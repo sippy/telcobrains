@@ -703,9 +703,7 @@ class GatewayHTTPHandler:
             payload = {
                 "ws_path": _normalize_config_path(self.config.path),
                 "ws_url": self._bootstrap_ws_url(request.headers),
-                "limits": self.ingress.bootstrap_limits(
-                    max_frame_bytes=self.config.max_message_bytes,
-                ),
+                "limits": self.ingress.bootstrap_limits(),
                 "model_name": model_name,
                 "runtime_surface": self._runtime_surface,
                 "runtime_capabilities": self._capabilities,
@@ -741,9 +739,7 @@ class GatewayHTTPHandler:
             "ws_path": expected_path,
             "ws_url": ws_url,
             "expires_in": self.config.token_ttl_s,
-            "limits": self.ingress.bootstrap_limits(
-                max_frame_bytes=self.config.max_message_bytes,
-            ),
+            "limits": self.ingress.bootstrap_limits(),
             "model_name": model_name,
             "runtime_surface": self._runtime_surface,
             "runtime_capabilities": self._capabilities,

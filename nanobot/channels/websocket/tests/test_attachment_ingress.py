@@ -210,6 +210,34 @@ async def test_real_listener_large_binary_and_reference_delivery(gateway, mime, 
         assert path.exists()
 
 
+async def test_large_text_reaches_model_and_oversized_frame_is_dropped(gateway):
+    channel, bus, http_url, ws_url = gateway
+    large = "x" * (64 * 1024 + 1024)
+    async with connect(ws_url) as ws:
+        ready = await event(ws, "ready")
+        payload = json.dumps({
+            "type": "message", "chat_id": ready["chat_id"], "content": large,
+            "webui": True, "turn_id": "big-text",
+        })
+        assert 64 * 1024 < len(payload.encode("utf-8")) < 1_048_576
+        await ws.send(payload)
+        assert (await event(ws, "message_accepted"))["turn_id"] == "big-text"
+        inbound = await asyncio.wait_for(bus.consume_inbound(), 2)
+        assert inbound.content == large
+
+    # Genuinely over the 1 MiB transport budget: the frame guard closes the
+    # connection with 1009 before any dispatch happens.
+    async with connect(ws_url) as ws:
+        ready = await event(ws, "ready")
+        payload = json.dumps({
+            "type": "message", "chat_id": ready["chat_id"], "content": "x" * 1_100_000,
+            "webui": True, "turn_id": "too-big",
+        })
+        await ws.send(payload)
+        await ws.wait_closed()
+        assert ws.close_code == 1009
+
+
 async def test_capability_is_required_owner_scoped_and_revoked(gateway):
     channel, _, http_url, ws_url = gateway
     async with aiohttp.ClientSession() as http:

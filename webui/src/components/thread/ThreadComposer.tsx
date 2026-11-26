@@ -136,6 +136,11 @@ import {
   type QueuedPromptContent,
 } from "@/components/thread/useQueuedPrompt";
 
+// Fallback text budget before the gateway's bootstrap limits arrive: the
+// default WebSocket frame budget (36 MiB) minus the 64 KiB JSON envelope
+// reserve, matching the budget the backend derives for its own guard.
+const DEFAULT_MAX_TEXT_BYTES = 37_748_736 - 64 * 1024;
+
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
@@ -542,7 +547,7 @@ export function ThreadComposer({
   const maxAttachments = ingressLimits?.attachments.max_count
     ?? MAX_ATTACHMENTS_PER_MESSAGE;
   const maxFileBytes = ingressLimits?.attachments.max_file_bytes ?? MAX_ATTACHMENT_BYTES;
-  const maxTextBytes = ingressLimits?.message.max_text_bytes ?? 64 * 1024;
+  const maxTextBytes = ingressLimits?.message.max_text_bytes ?? DEFAULT_MAX_TEXT_BYTES;
 
   const formatRejection = useCallback(
     (reason: Exclude<AttachmentError, "too_large">): string => {

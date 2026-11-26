@@ -375,6 +375,23 @@ describe("ThreadComposer — attachments", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
+  it("sends a pasted message over 64 KiB when it fits the transport-derived budget", () => {
+    const onSend = vi.fn();
+    const big = "x".repeat(64 * 1024 + 1024);
+    render(
+      <ThreadComposer
+        onSend={onSend}
+        ingressLimits={ingressLimits({ maxTextBytes: 1024 * 1024 })}
+      />,
+    );
+
+    const textarea = screen.getByLabelText(/message input/i);
+    fireEvent.change(textarea, { target: { value: big } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+
+    expect(onSend).toHaveBeenCalledWith(big, undefined, undefined);
+  });
+
   it("accepts supported documents from paste and drop", async () => {
     const pasted = pdfFile("pasted.pdf");
     const dropped = pdfFile("dropped.pdf");

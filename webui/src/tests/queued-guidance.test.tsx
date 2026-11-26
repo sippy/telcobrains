@@ -103,6 +103,28 @@ describe("merged waiting messages", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
+  it("queues a pasted message over 64 KiB when it fits the transport-derived budget", () => {
+    const onSend = vi.fn();
+    const big = "x".repeat(64 * 1024 + 1024);
+    render(
+      <ThreadComposer onSend={onSend} isStreaming ingressLimits={limits({}, 1024 * 1024)} />,
+    );
+    enter(big);
+    expect(screen.getByRole("group", { name: "Waiting to send" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Send now" }));
+    expect(onSend).toHaveBeenCalledWith(big, undefined, { continueActiveTurn: true });
+  });
+
+  it("rejects a queued message that overflows the transport-derived budget", () => {
+    const onSend = vi.fn();
+    render(
+      <ThreadComposer onSend={onSend} isStreaming ingressLimits={limits({}, 65536)} />,
+    );
+    enter("x".repeat(65536 + 1024));
+    expect(screen.getByText(/Message text is too large/)).toBeInTheDocument();
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
   it("counts the combined formatted quotes and separators against the text limit", () => {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify([
       { id: "first", text: "1", quotedContext: "first quote" },

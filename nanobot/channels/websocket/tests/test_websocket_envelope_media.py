@@ -18,11 +18,17 @@ from nanobot.webui.gateway_services import build_gateway_services
 
 
 def _make_channel(
-    session_manager: SessionManager | None = None, *, workspace: Path | None = None, restricted: bool = False,
+    session_manager: SessionManager | None = None,
+    *,
+    workspace: Path | None = None,
+    restricted: bool = False,
+    max_message_bytes: int | None = None,
 ) -> WebSocketChannel:
     bus = MagicMock()
     bus.publish_inbound = AsyncMock()
     cfg = {"enabled": True, "allowFrom": ["*"], "websocketRequiresToken": False}
+    if max_message_bytes is not None:
+        cfg["maxMessageBytes"] = max_message_bytes
     parsed = WebSocketConfig.model_validate(cfg)
     gateway = build_gateway_services(
         config=parsed,
@@ -105,8 +111,28 @@ async def test_webui_message_acceptance_echoes_turn_id() -> None:
 
 
 @pytest.mark.asyncio
-async def test_message_text_policy_is_independent_from_transport_limit() -> None:
+async def test_message_text_over_64kib_reaches_dispatch_under_default_budget() -> None:
     channel = _make_channel()
+    mock_conn = AsyncMock()
+    content = "x" * (64 * 1024 + 1024)
+    envelope = {
+        "type": "message",
+        "chat_id": "abc123",
+        "content": content,
+        "turn_id": "turn-big-text",
+    }
+
+    await channel._dispatch_envelope(mock_conn, "client-1", envelope)
+
+    channel._handle_message.assert_awaited_once()
+    assert channel._handle_message.call_args.kwargs["content"] == content
+
+
+@pytest.mark.asyncio
+async def test_message_text_policy_stays_inside_transport_budget() -> None:
+    # 128 KiB frame budget minus the 64 KiB envelope reserve leaves 64 KiB
+    # for text; 66_000 UTF-8 bytes overflow that budget.
+    channel = _make_channel(max_message_bytes=128 * 1024)
     mock_conn = AsyncMock()
     envelope = {
         "type": "message",
@@ -126,6 +152,62 @@ async def test_message_text_policy_is_independent_from_transport_limit() -> None
         "reason": "text_too_large",
         "turn_id": "turn-text-policy",
     }
+
+
+@pytest.mark.asyncio
+async def test_over_budget_message_is_rejected_when_queued_behind_a_live_turn() -> None:
+    channel = _make_channel(max_message_bytes=128 * 1024)
+    mock_conn = AsyncMock()
+    await channel._dispatch_envelope(mock_conn, "client-1", {
+        "type": "message", "chat_id": "abc123", "content": "first",
+        "webui": True, "turn_id": "turn-live",
+    })
+    await channel._dispatch_envelope(mock_conn, "client-1", {
+        "type": "message", "chat_id": "abc123", "content": "x" * (64 * 1024 + 1),
+        "webui": True, "turn_id": "turn-queued",
+    })
+
+    channel._handle_message.assert_awaited_once()
+    events = [json.loads(call.args[0]) for call in mock_conn.send.await_args_list]
+    rejected = [event for event in events if event.get("event") == "error"]
+    assert rejected[-1] == {
+        "event": "error",
+        "chat_id": "abc123",
+        "detail": "message_rejected",
+        "reason": "text_too_large",
+        "turn_id": "turn-queued",
+    }
+
+
+@pytest.mark.asyncio
+async def test_large_message_is_accepted_and_queued_behind_a_live_turn() -> None:
+    channel = _make_channel()
+    mock_conn = AsyncMock()
+    content = "x" * (64 * 1024 + 1024)
+    await channel._dispatch_envelope(mock_conn, "client-1", {
+        "type": "message", "chat_id": "abc123", "content": "first",
+        "webui": True, "turn_id": "turn-live",
+    })
+    await channel._dispatch_envelope(mock_conn, "client-1", {
+        "type": "message", "chat_id": "abc123", "content": content,
+        "webui": True, "turn_id": "turn-queued",
+    })
+
+    channel._handle_message.assert_awaited()
+    assert [call.kwargs["content"] for call in channel._handle_message.await_args_list] == [
+        "first",
+        content,
+    ]
+    accepted = [
+        json.loads(call.args[0])
+        for call in mock_conn.send.await_args_list
+        if json.loads(call.args[0]).get("event") == "message_accepted"
+    ]
+    assert [(event["turn_id"], event["starts_turn"]) for event in accepted] == [
+        ("turn-live", True),
+        ("turn-queued", False),
+    ]
+    assert accepted[1].get("waiting_for_model") is True
 
 
 @pytest.mark.asyncio

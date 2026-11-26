@@ -14,7 +14,7 @@ from nanobot.config.paths import get_media_dir
 from nanobot.webui.automation_routes import WebUIAutomationRoutes
 from nanobot.webui.gateway_endpoint import WebUIGatewayEndpoint
 from nanobot.webui.gateway_tokens import GatewayTokenStore
-from nanobot.webui.ingress_policy import DEFAULT_WEBUI_INGRESS_POLICY, WebUIIngressPolicy
+from nanobot.webui.ingress_policy import WebUIIngressPolicy
 from nanobot.webui.media_gateway import WebUIMediaGateway
 from nanobot.webui.session_projection import WebUISessionProjection
 from nanobot.webui.settings_services import WebUISettingsServices
@@ -93,14 +93,13 @@ def build_gateway_services(
         refresh_runtime_config=refresh_runtime_config,
     )
     tokens = GatewayTokenStore()
-    ingress = DEFAULT_WEBUI_INGRESS_POLICY
-    minimum_frame_bytes = ingress.minimum_full_policy_frame_bytes()
-    if config.max_message_bytes < minimum_frame_bytes:
+    ingress = WebUIIngressPolicy(max_frame_bytes=config.max_message_bytes)
+    if config.max_message_bytes < ingress.minimum_frame_bytes():
         logger.warning(
-            "WebSocket maxMessageBytes={} is below the WebUI ingress policy capacity={}; "
-            "policy-valid messages may still hit the transport frame guard",
+            "WebSocket maxMessageBytes={} leaves no room for message text after the "
+            "{}-byte envelope reserve; every WebUI text message will be rejected",
             config.max_message_bytes,
-            minimum_frame_bytes,
+            ingress.envelope_reserve_bytes,
         )
     media = WebUIMediaGateway(
         workspace_path=workspace_path,

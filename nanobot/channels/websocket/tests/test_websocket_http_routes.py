@@ -254,7 +254,7 @@ async def test_bootstrap_returns_token_for_localhost(
                 "max_frame_bytes": 1_048_576,
                 "envelope_reserve_bytes": 65_536,
             },
-            "message": {"max_text_bytes": 65_536},
+            "message": {"max_text_bytes": 1_048_576 - 65_536},
             "attachments": {
                 "max_count": 4,
                 "max_file_bytes": 6_291_456,
