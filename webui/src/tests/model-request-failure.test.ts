@@ -45,4 +45,38 @@ describe("model request failure copy", () => {
       "Try again later or choose another model.",
     );
   });
+
+  it("reports a policy rejection with the exact provider code and no retry advice", () => {
+    const copy = resolveModelRequestFailureCopy(
+      { errorKind: "policy_rejection", providerCode: "cyber_policy" },
+      i18n.t,
+    );
+
+    expect(copy.title).toBe("The provider declined this request");
+    expect(copy.body).toBe("Provider reason: cyber_policy.");
+    expect(copy.body).not.toMatch(/try again|another model|retry/i);
+  });
+
+  it("includes the sanitized provider sentence for a policy rejection", () => {
+    const body = resolveModelRequestFailureCopy(
+      {
+        errorKind: "policy_rejection",
+        providerCode: "cyber_policy",
+        providerDetail:
+          "This request was declined because it was assessed to describe a cyberattack technique.",
+      },
+      i18n.t,
+    ).body;
+
+    expect(body).toBe(
+      "Provider reason: cyber_policy. This request was declined because it was assessed to describe a cyberattack technique.",
+    );
+  });
+
+  it("keeps safe policy copy when the code is absent and offers no retry or model change", () => {
+    const body = resolveModelRequestFailureCopy({ errorKind: "policy_rejection" }, i18n.t).body;
+
+    expect(body).toBe("The provider declined this request for a policy reason.");
+    expect(body).not.toMatch(/try again|another model|retry/i);
+  });
 });

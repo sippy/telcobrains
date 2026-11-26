@@ -677,12 +677,20 @@ class WebuiTurnCoordinator:
             failure_kind=event.failure_kind,
             failure_error_kind=event.failure_error_kind,
             failure_attempts=event.failure_attempts,
+            failure_reset_time=event.failure_reset_time,
+            failure_reset_timezone=event.failure_reset_timezone,
+            failure_code=event.failure_code,
+            failure_detail=event.failure_detail,
         )
         if self.recovery is not None:
             await self.recovery.turn_completed(
                 event.context.session_key,
                 failure_kind=event.failure_kind,
                 failure_error_kind=event.failure_error_kind,
+                failure_reset_time=event.failure_reset_time,
+                failure_reset_timezone=event.failure_reset_timezone,
+                failure_code=event.failure_code,
+                failure_detail=event.failure_detail,
             )
         if event.outcome == "completed" and is_webui_session_key(event.context.session_key):
             turn_id = event.context.metadata.get(WEBUI_TURN_METADATA_KEY)
@@ -741,6 +749,10 @@ class WebuiTurnCoordinator:
         failure_kind: str | None = None,
         failure_error_kind: str | None = None,
         failure_attempts: int | None = None,
+        failure_reset_time: str | None = None,
+        failure_reset_timezone: str | None = None,
+        failure_code: str | None = None,
+        failure_detail: str | None = None,
     ) -> None:
         if msg.channel != "websocket":
             return
@@ -760,8 +772,14 @@ class WebuiTurnCoordinator:
                     failure_kind=failure_kind,
                     failure_error_kind=failure_error_kind,
                     failure_attempts=failure_attempts,
+                    failure_reset_time=failure_reset_time,
+                    failure_reset_timezone=failure_reset_timezone,
+                    failure_code=failure_code,
+                    failure_detail=failure_detail,
                     failure_message=(
-                        "Model provider request failed. Check the provider configuration or "
+                        "The provider declined this request."
+                        if failure_kind == "model" and failure_error_kind == "policy_rejection"
+                        else "Model provider request failed. Check the provider configuration or "
                         "service status, then try again."
                         if failure_kind == "model"
                         else "This turn failed and has ended."

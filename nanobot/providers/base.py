@@ -357,6 +357,15 @@ class LLMResponse:
     error_code: str | None = None  # Provider/code semantic, e.g. rate_limit_exceeded.
     error_retry_after_s: float | None = None
     error_should_retry: bool | None = None
+    # Clean, display-ready limit-reset details (e.g. a subscription usage
+    # limit's reset clock time and IANA time zone). Providers set these only
+    # from validated, bounded values; raw provider text is never stored here.
+    error_reset_time: str | None = field(default=None, repr=False)
+    error_reset_timezone: str | None = field(default=None, repr=False)
+    # Clean, display-ready provider rejection detail (sanitized bounded plain
+    # text). Set only by the policy-rejection mapping; raw response bodies and
+    # request input never pass through this channel.
+    error_detail: str | None = field(default=None, repr=False)
     # A failed fallback must not replace the selected model's public diagnosis.
     # Keep this separate from the last response's retry policy.
     primary_error_kind: str | None = field(default=None, repr=False)
@@ -377,6 +386,93 @@ class LLMResponse:
 
 
 _SYNTHETIC_USER_CONTENT = "(conversation continued)"
+
+
+def valid_reset_clock(value: str) -> bool:
+    """True when *value* is a real 12-hour clock such as ``1pm`` or ``3:30pm``."""
+    if not isinstance(value, str):
+        return False
+    clock, suffix = value[:-2], value[-2:]
+    for fmt in ("%I:%M", "%I"):
+        try:
+            datetime.strptime(f"{clock}{suffix.upper()}", fmt + "%p")
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def valid_reset_timezone(value: str) -> bool:
+    """True when *value* is a valid IANA time zone name.
+
+    Callers restrict the shape to zone-name characters (no dots or leading
+    slash), so this can never be read as a filesystem path.
+    """
+    if not isinstance(value, str):
+        return False
+    try:
+        ZoneInfo(value)
+    except (KeyError, ValueError, OSError, TypeError):
+        return False
+    return True
+
+
+_ERROR_DETAIL_MAX_CHARS = 512
+_UNSAFE_TEXT_CHARS_RE = re.compile(
+    # C0 controls (except \n and \t), DEL, C1 controls, and format characters
+    # (zero-width and bidi overrides) are stripped from provider-facing detail.
+    "[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u0080-\u009f"
+    "\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
+)
+_UNICODE_SPACE_RE = re.compile("[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]")
+_SECRET_TEXT_PATTERNS = (
+    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{8,}"),
+    re.compile(
+        r"(?i)\b(api[_-]?key|apikey|access[_-]?token|auth[_-]?token|secret|password|passwd"
+        r"|credential|authorization|session[_-]?token)\b(\s*[:=]\s*)\S+"
+    ),
+)
+
+
+def sanitize_provider_error_detail(text: object) -> str | None:
+    """Reduce an arbitrary provider rejection message to bounded safe plain text.
+
+    Credentials are redacted in place, unsafe control characters are dropped,
+    and the result is flattened to a single bounded line. Returns ``None`` when
+    nothing safe remains. The output is idempotent: boundary code re-runs this
+    function and compares to reject raw, un-sanitized, or stale stored values.
+    """
+    if not isinstance(text, str):
+        return None
+    cleaned = _UNSAFE_TEXT_CHARS_RE.sub("", text)
+    cleaned = _UNICODE_SPACE_RE.sub(" ", cleaned)
+    for index, pattern in enumerate(_SECRET_TEXT_PATTERNS):
+        if index == 2:
+            cleaned = pattern.sub("Bearer [redacted]", cleaned)
+        elif index == 3:
+            cleaned = pattern.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", cleaned)
+        else:
+            cleaned = pattern.sub("[redacted]", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > _ERROR_DETAIL_MAX_CHARS:
+        cut = cleaned[: _ERROR_DETAIL_MAX_CHARS - 1]
+        space = cut.rfind(" ")
+        if space > _ERROR_DETAIL_MAX_CHARS // 2:
+            cut = cut[:space]
+        cleaned = f"{cut.rstrip()}\u2026"
+    return cleaned
+
+
+_SAFE_POLICY_CODE_RE = re.compile(r"[a-z0-9_]{1,64}")
+
+
+def is_safe_policy_code(value: object) -> bool:
+    """True when *value* is a bounded provider policy-rejection code token."""
+    return isinstance(value, str) and _SAFE_POLICY_CODE_RE.fullmatch(value) is not None
 
 
 class LLMProvider(ABC):
@@ -1591,7 +1687,7 @@ class LLMProvider(ABC):
         # A plain 403 can be a policy or permission rejection, not bad credentials.
         if kind in {"authentication", "oauth_auth_required"} or response.error_status_code == 401:
             return "authentication"
-        if kind in {"connection", "timeout", "image_request_rejected"}:
+        if kind in {"connection", "timeout", "image_request_rejected", "policy_rejection"}:
             return kind
         if response.error_status_code == 429:
             return "rate_limit"

@@ -802,6 +802,18 @@ export function useNanobotStream(
                 ? { errorKind: ev.failure_error_kind }
                 : {}),
               ...(failureAttempts !== undefined ? { attempts: failureAttempts } : {}),
+              ...(typeof ev.failure_reset_time === "string"
+                ? { resetTime: ev.failure_reset_time }
+                : {}),
+              ...(typeof ev.failure_reset_timezone === "string"
+                ? { resetTimezone: ev.failure_reset_timezone }
+                : {}),
+              ...(typeof ev.failure_code === "string"
+                ? { providerCode: ev.failure_code }
+                : {}),
+              ...(typeof ev.failure_detail === "string"
+                ? { providerDetail: ev.failure_detail }
+                : {}),
             }
           : null;
         // Recovery decides whether an image failure needs an action card or just a toast.
@@ -826,6 +838,12 @@ export function useNanobotStream(
             : {}),
           ...(typeof ev.reply_preserved === "boolean"
             ? { reply_preserved: ev.reply_preserved }
+            : {}),
+          ...(typeof ev.failure_code === "string"
+            ? { failure_code: ev.failure_code }
+            : {}),
+          ...(typeof ev.failure_detail === "string"
+            ? { failure_detail: ev.failure_detail }
             : {}),
         };
         const inputRejected = ev.status === "recovered" && ev.reason === "input_rejected";

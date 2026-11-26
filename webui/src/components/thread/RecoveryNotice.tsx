@@ -38,17 +38,27 @@ export function RecoveryNotice({ state, onContinue, onDismiss, onOpenSettings, o
 
   const contextUnavailable = state.can_continue === false;
   const modelFailure = state.reason === "model_request_failed"
-    ? resolveModelRequestFailureCopy({ errorKind: state.failure_error_kind }, t)
+    ? resolveModelRequestFailureCopy({
+        errorKind: state.failure_error_kind,
+        ...(state.failure_reset_time ? { resetTime: state.failure_reset_time } : {}),
+        ...(state.failure_reset_timezone ? { resetTimezone: state.failure_reset_timezone } : {}),
+        ...(state.failure_code ? { providerCode: state.failure_code } : {}),
+        ...(state.failure_detail ? { providerDetail: state.failure_detail } : {}),
+      }, t)
     : null;
   const imageFailure = modelFailure !== null && isImageRequestFailure(state.failure_error_kind);
   const openSettings = imageFailure ? onInspectImagePreset : onOpenSettings;
   const title = modelFailure?.title ?? (state.status === "failed"
     ? t("recovery.failed", { defaultValue: "Task recovery failed" })
     : t("recovery.interrupted", { defaultValue: "Task interrupted" }));
+  // A policy rejection is terminal for the request: keep the provider's own
+  // reason visible even though no Continue is offered for it.
   const detail = contextUnavailable || state.status === "failed"
-    ? t("recovery.failedHelp", {
-        defaultValue: "The saved task could not be restored safely. Review it before continuing.",
-      })
+    ? (modelFailure && state.failure_error_kind === "policy_rejection"
+        ? modelFailure.body
+        : t("recovery.failedHelp", {
+            defaultValue: "The saved task could not be restored safely. Review it before continuing.",
+          }))
     : modelFailure && !imageFailure && state.reply_preserved === true
       ? t("recovery.replyPreserved", { defaultValue: "Reply saved. You can continue." })
       : modelFailure?.body ?? t("recovery.review", { defaultValue: "Review the task before continuing. Tools will not be replayed automatically." });

@@ -2569,7 +2569,11 @@
       "imageInputBody": "Esta solicitud incluye imágenes. Revisa este preajuste o usa uno compatible con imágenes.",
       "unknownTitle": "La solicitud al proveedor del modelo falló",
       "bodyWithAttempt": "Se detuvo tras {{attempts}} intentos. Inténtalo más tarde o elige otro modelo.",
-      "body": "Inténtalo más tarde o elige otro modelo."
+      "body": "Inténtalo más tarde o elige otro modelo.",
+      "policyRejectionTitle": "El proveedor del modelo rechazó esta solicitud",
+      "policyRejectionBody": "Código de motivo del proveedor: {{code}}.",
+      "policyRejectionBodyWithDetail": "Código de motivo del proveedor: {{code}}. {{detail}}",
+      "policyRejectionBodyNoCode": "El proveedor rechazó esta solicitud por una política de seguridad."
     }
   },
   "workspace": {

@@ -27,6 +27,7 @@ from nanobot.providers.base import (
     LLMUsage,
     ProviderCallContext,
     ProviderConversationState,
+    sanitize_provider_error_detail,
 )
 from nanobot.providers.compaction import (
     NativeCompaction,
@@ -63,6 +64,12 @@ DEFAULT_OPENAI_CODEX_MODELS_URL = "https://chatgpt.com/backend-api/codex/models"
 # Avoid restricting model discovery to a pinned Codex client release.
 OPENAI_CODEX_CATALOG_CLIENT_VERSION = "99.99.99"
 DEFAULT_ORIGINATOR = "nanobot"
+
+# Deliberate public mapping of the stable OpenAI safety-policy rejection
+# codes to the non-retryable ``policy_rejection`` category. These are the
+# only codes that end a request because the provider policy refused it;
+# every other Codex failure keeps the existing retry/fallback behavior.
+_CODEX_POLICY_ERROR_CODES = frozenset({"cyber_policy", "misalignment_policy_violation"})
 
 
 _LANGFUSE_TRACE_WARNING = "Langfuse tracing failed for Codex request: {}"
@@ -606,6 +613,7 @@ class _CodexHTTPError(RuntimeError):
         error_param: str | None = None,
         error_message: str | None = None,
         request_id: str | None = None,
+        policy_detail: str | None = None,
     ):
         super().__init__(message)
         self.status_code = status_code
@@ -617,6 +625,7 @@ class _CodexHTTPError(RuntimeError):
         self.error_param = error_param
         self.error_message = error_message
         self.request_id = request_id
+        self.policy_detail = policy_detail
 
 
 async def _request_codex(
@@ -649,7 +658,26 @@ def _build_codex_http_error(status_code: int, headers: httpx.Headers, raw: str) 
         compaction_unsupported=compaction_unsupported,
         error_param=error_param, error_message=error_message,
         request_id=_diagnostic_token(headers.get("x-request-id")),
+        policy_detail=_codex_policy_detail(raw, error_code),
     )
+
+
+def _codex_policy_detail(raw: str, error_code: str | None) -> str | None:
+    """Sanitize the customer-safe policy rejection message, or return ``None``.
+
+    Only the known policy codes qualify. The message is bounded, redacted
+    plain text; the raw body and the rejected request are never retained.
+    """
+    if error_code not in _CODEX_POLICY_ERROR_CODES or len(raw) > 65_536:
+        return None
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return None
+    error = cast(dict[str, object], payload).get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        return None
+    return sanitize_provider_error_detail(error.get("message"))
 
 
 def _prompt_cache_key(session_id: str) -> str:
@@ -728,6 +756,14 @@ def _codex_error_response(exc: Exception) -> LLMResponse:
         error_kind = "http"
         default_detail = "HTTP request failed"
 
+    policy_detail = getattr(exc, "policy_detail", None)
+    if getattr(exc, "error_code", None) in _CODEX_POLICY_ERROR_CODES:
+        # A safety-policy rejection is terminal for this request. It must not
+        # be retried or rerouted; the UI reports it through the public
+        # policy-rejection category with the sanitized provider message.
+        error_kind = "policy_rejection"
+        should_retry = False
+
     if status_code is not None and should_retry is None:
         retry_content = (
             None if int(status_code) == 429 and isinstance(exc, _CodexHTTPError) else detail
@@ -752,6 +788,7 @@ def _codex_error_response(exc: Exception) -> LLMResponse:
         error_code=getattr(exc, "error_code", None),
         error_retry_after_s=retry_after,
         error_should_retry=should_retry,
+        error_detail=policy_detail,
     )
 
 

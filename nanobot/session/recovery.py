@@ -10,6 +10,12 @@ from uuid import uuid4
 from loguru import logger
 
 from nanobot.bus.events import InboundMessage
+from nanobot.providers.base import (
+    is_safe_policy_code,
+    sanitize_provider_error_detail,
+    valid_reset_clock,
+    valid_reset_timezone,
+)
 from nanobot.session.manager import Session
 from nanobot.session.message_metadata import persisted_message
 from nanobot.session.session_messages import session_message_envelope, session_message_input
@@ -511,9 +517,23 @@ def recovery_state_from_metadata(metadata: Mapping[str, Any] | None) -> dict[str
     failure_error_kind = state.get("failure_error_kind")
     if isinstance(failure_error_kind, str) and failure_error_kind in {
         "authentication", "billing", "connection", "timeout", "rate_limit", "server", "unknown",
-        "unsupported_image", "image_request_rejected",
+        "unsupported_image", "image_request_rejected" "policy_rejection",
     }:
         payload["failure_error_kind"] = failure_error_kind
+    # Policy-rejection details are display facts, exposed only for that kind
+    # and only while both values still validate; anything else (including raw
+    # or stale provider text) is dropped at this boundary.
+    if failure_error_kind == "policy_rejection":
+        failure_code = state.get("failure_code")
+        if is_safe_policy_code(failure_code):
+            payload["failure_code"] = failure_code
+        failure_detail = state.get("failure_detail")
+        if (
+            isinstance(failure_detail, str)
+            and failure_detail
+            and sanitize_provider_error_detail(failure_detail) == failure_detail
+        ):
+            payload["failure_detail"] = failure_detail
     if state.get("reply_preserved") is True:
         payload["reply_preserved"] = True
     return payload

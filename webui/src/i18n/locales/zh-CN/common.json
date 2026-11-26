@@ -2751,7 +2751,11 @@
       "imageInputBody": "这次请求包含图片。请检查此预设，或使用支持图片的预设。",
       "unknownTitle": "模型提供商请求失败",
       "bodyWithAttempt": "已尝试 {{attempts}} 次，仍未成功。可稍后继续或切换模型。",
-      "body": "可稍后继续或切换模型。"
+      "body": "可稍后继续或切换模型。",
+      "policyRejectionTitle": "提供商拒绝了此请求",
+      "policyRejectionBody": "提供商原因代码：{{code}}。",
+      "policyRejectionBodyWithDetail": "提供商原因代码：{{code}}。{{detail}}",
+      "policyRejectionBodyNoCode": "提供商因安全策略拒绝了此请求。"
     }
   },
   "workspace": {

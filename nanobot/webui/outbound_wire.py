@@ -13,6 +13,7 @@ from nanobot.bus.outbound_events import (
 )
 from nanobot.context_graph import ContextGraph, ContextGraphParts, ContextSnapshot
 from nanobot.events import AgentEvent, CompactionReason, ModelRequestEvent
+from nanobot.providers.base import is_safe_policy_code, sanitize_provider_error_detail
 from nanobot.webui.metadata import WEBUI_TURN_METADATA_KEY
 
 _JSONValue: TypeAlias = (
@@ -72,6 +73,10 @@ class RecoveryStateWirePayload(_ChatWirePayload):
     can_continue: NotRequired[bool]
     failure_error_kind: NotRequired[str]
     reply_preserved: NotRequired[bool]
+    failure_reset_time: NotRequired[str]
+    failure_reset_timezone: NotRequired[str]
+    failure_code: NotRequired[str]
+    failure_detail: NotRequired[str]
 
 
 class RetryStatusWirePayload(_ChatWirePayload):
@@ -95,6 +100,8 @@ class TurnEndWirePayload(_ChatWirePayload):
     failure_error_kind: NotRequired[str]
     failure_attempts: NotRequired[int]
     failure_message: NotRequired[str]
+    failure_code: NotRequired[str]
+    failure_detail: NotRequired[str]
 
 
 class ModelRequestWirePayload(_ChatWirePayload):
@@ -230,7 +237,36 @@ def encode_recovery_state(
         payload["failure_error_kind"] = event.failure_error_kind
     if event.reply_preserved is not None:
         payload["reply_preserved"] = event.reply_preserved
+    # Reset details are a usage-limit-only display fact; never surface them
+    # for other failure kinds.
+    if (
+        event.failure_error_kind == "usage_limit"
+        and event.failure_reset_time is not None
+        and event.failure_reset_timezone is not None
+    ):
+        payload["failure_reset_time"] = event.failure_reset_time
+        payload["failure_reset_timezone"] = event.failure_reset_timezone
+    _append_policy_rejection_details(payload, event.failure_error_kind, event.failure_code, event.failure_detail)
     return payload
+
+
+def _append_policy_rejection_details(
+    payload: dict[str, Any],
+    failure_error_kind: str | None,
+    failure_code: str | None,
+    failure_detail: str | None,
+) -> None:
+    """Expose policy-rejection display facts only for that kind and when validated."""
+    if failure_error_kind != "policy_rejection":
+        return
+    if is_safe_policy_code(failure_code):
+        payload["failure_code"] = failure_code
+    if (
+        failure_detail is not None
+        and failure_detail
+        and sanitize_provider_error_detail(failure_detail) == failure_detail
+    ):
+        payload["failure_detail"] = failure_detail
 
 
 def encode_context_compaction(
@@ -355,4 +391,7 @@ def encode_turn_end(
         payload["failure_attempts"] = int(event.failure_attempts)
     if event.failure_message is not None:
         payload["failure_message"] = event.failure_message
+    _append_policy_rejection_details(
+        payload, event.failure_error_kind, event.failure_code, event.failure_detail
+    )
     return payload

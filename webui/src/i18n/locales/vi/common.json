@@ -2569,7 +2569,11 @@
       "imageInputBody": "Yêu cầu này có hình ảnh. Hãy kiểm tra cấu hình hoặc dùng cấu hình hỗ trợ hình ảnh.",
       "unknownTitle": "Yêu cầu tới nhà cung cấp mô hình không thành công",
       "bodyWithAttempt": "Đã dừng sau {{attempts}} lần thử. Hãy thử lại sau hoặc chọn mô hình khác.",
-      "body": "Hãy thử lại sau hoặc chọn mô hình khác."
+      "body": "Hãy thử lại sau hoặc chọn mô hình khác.",
+      "policyRejectionTitle": "Nhà cung cấp mô hình đã từ chối yêu cầu này",
+      "policyRejectionBody": "Mã lý do của nhà cung cấp: {{code}}.",
+      "policyRejectionBodyWithDetail": "Mã lý do của nhà cung cấp: {{code}}. {{detail}}",
+      "policyRejectionBodyNoCode": "Nhà cung cấp đã từ chối yêu cầu này theo chính sách an toàn."
     }
   },
   "workspace": {

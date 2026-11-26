@@ -2569,7 +2569,11 @@
       "imageInputBody": "Cette requête contient des images. Vérifiez le préréglage ou utilisez-en un qui accepte les images.",
       "unknownTitle": "Échec de la requête au fournisseur du modèle",
       "bodyWithAttempt": "Arrêt après {{attempts}} tentatives. Réessayez plus tard ou choisissez un autre modèle.",
-      "body": "Réessayez plus tard ou choisissez un autre modèle."
+      "body": "Réessayez plus tard ou choisissez un autre modèle.",
+      "policyRejectionTitle": "Le fournisseur du modèle a refusé cette requête",
+      "policyRejectionBody": "Code de raison du fournisseur : {{code}}.",
+      "policyRejectionBodyWithDetail": "Code de raison du fournisseur : {{code}}. {{detail}}",
+      "policyRejectionBodyNoCode": "Le fournisseur a refusé cette requête pour une raison de politique de sécurité."
     }
   },
   "workspace": {

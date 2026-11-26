@@ -22,6 +22,9 @@ test("formats actionable terminal model failures without inventing retries", () 
     "Model provider request failed. "
       + "Check the provider configuration or service status, then try again.",
   )
+  expect(terminalModelFailureLine("policy_rejection")).toBe(
+    "The provider declined this request.",
+  )
 })
 
 describe("NanobotTui with a Herdr pane title reporter", () => {

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import ssl
 from types import SimpleNamespace
 from typing import Any
@@ -11,6 +12,7 @@ import pytest
 from loguru import logger
 
 import nanobot.providers.base as provider_base
+from nanobot.providers.base import LLMProvider, sanitize_provider_error_detail
 from nanobot.config.schema import Config, ModelPresetConfig
 from nanobot.events import ContextCompactionEvent, EventSink
 from nanobot.providers.factory import make_provider
@@ -21,6 +23,7 @@ from nanobot.providers.openai_codex_provider import (
     _build_reasoning_options,
     _codex_error_details,
     _codex_error_response,
+    _codex_policy_detail,
     _CodexHTTPError,
     _request_codex,
 )
@@ -1562,3 +1565,97 @@ async def test_codex_session_overrides_preset_wire_fields_without_changing_other
     assert [body["reasoning"] for body in bodies] == [
         {"effort": effort, "summary": "detailed"} for effort in ["high", "low", "high", "high", "high"]
     ]
+
+# --- OpenAI Codex safety-policy rejection (synthetic error metadata only) ---
+
+_POLICY_MESSAGE = "This request was declined because it was assessed to describe a cyberattack technique."
+
+
+def _policy_raw_body(code: str, message: object) -> str:
+    return json.dumps({"error": {"type": "invalid_request", "code": code, "message": message, "param": None}})
+
+
+@pytest.mark.parametrize("code", ["cyber_policy", "misalignment_policy_violation"])
+def test_codex_policy_rejection_maps_to_public_policy_category(code: str) -> None:
+    exc = _build_codex_http_error(400, httpx.Headers(), _policy_raw_body(code, _POLICY_MESSAGE))
+
+    response = _codex_error_response(exc)
+
+    assert response.finish_reason == "error"
+    assert response.error_kind == "policy_rejection"
+    assert response.error_should_retry is False
+    assert response.error_code == code
+    assert response.error_type == "invalid_request"
+    # The exact provider sentence is preserved for the authorized display path.
+    assert response.error_detail == _POLICY_MESSAGE
+    # Public category, no automatic retry, and no fallback: the request is terminal.
+    assert LLMProvider.public_error_kind(response) == "policy_rejection"
+    assert LLMProvider.is_transient_response(response) is False
+    assert FallbackProvider._should_fallback(response) is False
+    # The transcript-facing content stays generic and never carries provider text.
+    assert _POLICY_MESSAGE not in (response.content or "")
+
+
+def test_codex_policy_rejection_detail_strips_secrets_and_bounds() -> None:
+    raw = _policy_raw_body(
+        "cyber_policy",
+        "Request rejected. Bearer sk-ProjAbc1234567890123456789 api_key: "
+        "sk-Abc123456789012345678901234567890123456 token eyJhbGciOiJIUzI1NiJ9"
+        ".eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J9jxmI1GuWVj9joy2LYZ0b6qXg8JvO3G0 "
+        "secret: hunter2 \u0001\u0002\u001b[31mred\u200e\u202a" + "padding " * 200,
+    )
+
+    response = _codex_error_response(_build_codex_http_error(400, httpx.Headers(), raw))
+
+    detail = response.error_detail
+    assert detail is not None
+    for secret in (
+        "sk-ProjAbc1234567890123456789",
+        "sk-Abc123456789012345678901234567890123456",
+        "eyJhbGciOiJIUzI1NiJ9",
+        "hunter2",
+    ):
+        assert secret not in detail
+    assert "[redacted]" in detail
+    # Unsafe control characters are dropped without corrupting the rest.
+    assert not any(ord(ch) < 32 for ch in detail)
+    assert "\u200e" not in detail and "\u202a" not in detail
+    # Bounded, single-line, idempotent.
+    assert len(detail) <= 512
+    assert "\n" not in detail
+    assert sanitize_provider_error_detail(detail) == detail
+
+
+@pytest.mark.parametrize("raw", [
+    json.dumps({"error": {"type": "invalid_request", "code": "cyber_policy", "message": 123}}),
+    json.dumps({"error": {"code": "cyber_policy"}}),
+])
+def test_codex_policy_rejection_without_message_keeps_category(raw: str) -> None:
+    response = _codex_error_response(_build_codex_http_error(400, httpx.Headers(), raw))
+
+    assert response.error_kind == "policy_rejection"
+    assert response.error_should_retry is False
+    assert response.error_detail is None
+
+
+@pytest.mark.parametrize("raw", [
+    json.dumps({"error": {"type": "invalid_request", "code": "rate_limit_exceeded", "message": "x"}}),
+    json.dumps({"error": {"type": "invalid_request", "message": "no code at all"}}),
+    "not json at all",
+    json.dumps({"error": "cyber_policy"}),
+])
+def test_codex_policy_detail_requires_known_policy_code_and_message(raw: str) -> None:
+    assert _codex_policy_detail(raw, None) is None
+    exc = _build_codex_http_error(400, httpx.Headers(), raw)
+    assert exc.policy_detail is None
+    assert _codex_error_response(exc).error_kind != "policy_rejection"
+
+
+def test_codex_transient_errors_do_not_gain_policy_detail() -> None:
+    for status, code in ((429, "rate_limit_exceeded"), (500, "server_error")):
+        raw = json.dumps({"error": {"type": "invalid_request", "code": code, "message": "transient"}})
+        exc = _build_codex_http_error(status, httpx.Headers(), raw)
+        response = _codex_error_response(exc)
+        assert exc.policy_detail is None
+        assert response.error_detail is None
+        assert response.error_kind != "policy_rejection"

@@ -72,6 +72,9 @@ _NON_FALLBACK_ERROR_KINDS = frozenset({
     "refusal",
     "context_length",
     "invalid_request",
+    # A provider policy rejection is terminal for the request; failover would
+    # resubmit the rejected input to another model.
+    "policy_rejection",
 })
 _FALLBACK_ERROR_TOKENS = (
     "rate_limit",

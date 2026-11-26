@@ -70,6 +70,11 @@ class TurnCompleted(AgentEvent):
     failure_kind: str | None = None
     failure_error_kind: str | None = None
     failure_attempts: int | None = None
+    failure_reset_time: str | None = None
+    failure_reset_timezone: str | None = None
+    # Bounded, sanitized provider policy-rejection code and message.
+    failure_code: str | None = None
+    failure_detail: str | None = None
 
 
 @dataclass(frozen=True)
@@ -285,6 +290,10 @@ class RuntimeEventPublisher:
         failure_kind: str | None = None,
         failure_error_kind: str | None = None,
         failure_attempts: int | None = None,
+        failure_reset_time: str | None = None,
+        failure_reset_timezone: str | None = None,
+        failure_code: str | None = None,
+        failure_detail: str | None = None,
         run_id: str | None = None,
     ) -> None:
         key = (session_key, run_id)
@@ -304,6 +313,10 @@ class RuntimeEventPublisher:
                 failure_kind=failure_kind,
                 failure_error_kind=failure_error_kind,
                 failure_attempts=failure_attempts,
+                failure_reset_time=failure_reset_time,
+                failure_reset_timezone=failure_reset_timezone,
+                failure_code=failure_code,
+                failure_detail=failure_detail,
             )
         )
 

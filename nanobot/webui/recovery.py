@@ -16,6 +16,12 @@ from nanobot.bus.outbound_events import (
     outbound_message_for_event,
 )
 from nanobot.bus.queue import MessageBus
+from nanobot.providers.base import (
+    is_safe_policy_code,
+    sanitize_provider_error_detail,
+    valid_reset_clock,
+    valid_reset_timezone,
+)
 from nanobot.session import turn_continuation
 from nanobot.session.display_history import HistoryFact, HistoryKind, HistoryReader
 from nanobot.session.history_visibility import is_hidden_history_message
@@ -160,6 +166,10 @@ class RecoveryCoordinator:
     async def turn_completed(
         self, session_key: str, *, failure_kind: str | None = None,
         failure_error_kind: str | None = None,
+        failure_reset_time: str | None = None,
+        failure_reset_timezone: str | None = None,
+        failure_code: str | None = None,
+        failure_detail: str | None = None,
     ) -> None:
         """Offer explicit continuation of committed model failures or resolve recovery."""
         chat_id = webui_chat_id(session_key)
@@ -182,9 +192,32 @@ class RecoveryCoordinator:
                 recovery_id=uuid4().hex,
                 attempts=cast(int, state.get("attempts", 0)) if state else 0,
                 reason="input_rejected" if input_rejected else "model_request_failed",
+                # A policy rejection is never retried automatically; a manual
+                # Continue (same provider/model, user-initiated) follows the
+                # ordinary eligibility rules below.
                 can_continue=not input_rejected and any(message.get("role") == "user" for message in session.messages),
             )
             result["failure_error_kind"] = failure_error_kind or "unknown"
+            if (
+                failure_error_kind == "usage_limit"
+                and isinstance(failure_reset_time, str)
+                and isinstance(failure_reset_timezone, str)
+                and valid_reset_clock(failure_reset_time)
+                and valid_reset_timezone(failure_reset_timezone)
+            ):
+                result["failure_reset_time"] = failure_reset_time
+                result["failure_reset_timezone"] = failure_reset_timezone
+            # Policy-rejection details are display facts only for that kind;
+            # anything that is not already in sanitized bounded form is dropped
+            # before it is persisted for the durable recovery/reattach path.
+            if failure_error_kind == "policy_rejection":
+                if is_safe_policy_code(failure_code):
+                    result["failure_code"] = failure_code
+                if (
+                    failure_detail is not None
+                    and sanitize_provider_error_detail(failure_detail) == failure_detail
+                ):
+                    result["failure_detail"] = failure_detail
             if reply_preserved:
                 result["reply_preserved"] = True
             await self.sessions.state.restore_interruption(session)
@@ -463,6 +496,10 @@ class RecoveryCoordinator:
                     can_continue=cast(bool | None, state.get("can_continue")),
                     failure_error_kind=cast(str | None, state.get("failure_error_kind")),
                     reply_preserved=cast(bool | None, state.get("reply_preserved")),
+                    failure_reset_time=cast(str | None, state.get("failure_reset_time")),
+                    failure_reset_timezone=cast(str | None, state.get("failure_reset_timezone")),
+                    failure_code=cast(str | None, state.get("failure_code")),
+                    failure_detail=cast(str | None, state.get("failure_detail")),
                 ),
             )
         )

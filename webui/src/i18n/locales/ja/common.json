@@ -2569,7 +2569,11 @@
       "imageInputBody": "このリクエストには画像が含まれています。プリセットを確認するか、画像対応のプリセットを使用してください。",
       "unknownTitle": "モデルプロバイダーへのリクエストに失敗しました",
       "bodyWithAttempt": "{{attempts}} 回試行して停止しました。後でもう一度試すか、別のモデルを選んでください。",
-      "body": "後でもう一度試すか、別のモデルを選んでください。"
+      "body": "後でもう一度試すか、別のモデルを選んでください。",
+      "policyRejectionTitle": "プロバイダーがこのリクエストを拒否しました",
+      "policyRejectionBody": "プロバイダーの理由コード: {{code}}。",
+      "policyRejectionBodyWithDetail": "プロバイダーの理由コード: {{code}}。{{detail}}",
+      "policyRejectionBodyNoCode": "プロバイダーが安全ポリシーによりこのリクエストを拒否しました。"
     }
   },
   "workspace": {

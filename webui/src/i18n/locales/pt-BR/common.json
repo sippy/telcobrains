@@ -2571,7 +2571,11 @@
       "imageInputBody": "Esta solicitação inclui imagens. Confira a predefinição ou use uma que aceite imagens.",
       "unknownTitle": "Falha na solicitação ao provedor do modelo",
       "bodyWithAttempt": "Interrompido após {{attempts}} tentativas. Tente mais tarde ou escolha outro modelo.",
-      "body": "Tente mais tarde ou escolha outro modelo."
+      "body": "Tente mais tarde ou escolha outro modelo.",
+      "policyRejectionTitle": "O provedor do modelo recusou esta solicitação",
+      "policyRejectionBody": "Código de motivo do provedor: {{code}}.",
+      "policyRejectionBodyWithDetail": "Código de motivo do provedor: {{code}}. {{detail}}",
+      "policyRejectionBodyNoCode": "O provedor recusou esta solicitação por uma política de segurança."
     }
   },
   "workspace": {

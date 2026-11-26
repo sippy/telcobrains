@@ -39,6 +39,8 @@ from nanobot.providers.base import (
     LLMUsage,
     ProviderCallContext,
     ProviderConversationState,
+    is_safe_policy_code,
+    sanitize_provider_error_detail,
 )
 from nanobot.providers.compaction import ProviderStateCommitError
 from nanobot.providers.conversation_state import ProviderConversationStateController
@@ -156,6 +158,12 @@ class AgentRunResult:
     stop_reason: str = "completed"
     error: str | None = None
     failure_error_kind: str | None = None
+    # Clean limit-reset details for a usage-limit failure (display-ready values).
+    failure_reset_time: str | None = None
+    failure_reset_timezone: str | None = None
+    # Bounded, sanitized provider policy-rejection code and message.
+    failure_code: str | None = None
+    failure_detail: str | None = None
     tool_events: list[dict[str, str]] = field(default_factory=list)
     had_injections: bool = False
     # Unstreamed terminal content or tail; excludes any prefix already delivered.
@@ -410,6 +418,10 @@ class AgentRunner:
         round_usages: list[LLMUsage] = []
         error: str | None = None
         failure_error_kind: str | None = None
+        failure_reset_time: str | None = None
+        failure_reset_timezone: str | None = None
+        failure_code: str | None = None
+        failure_detail: str | None = None
         stop_reason = "completed"
         tool_events: list[dict[str, str]] = []
         external_lookup_counts: dict[str, int] = {}
@@ -854,6 +866,21 @@ class AgentRunner:
                     length_recovery_parts.clear()
                     continue
                 failure_error_kind = LLMProvider.public_error_kind(response)
+                if failure_error_kind == "usage_limit":
+                    failure_reset_time = response.error_reset_time
+                    failure_reset_timezone = response.error_reset_timezone
+                if failure_error_kind == "policy_rejection":
+                    # Re-validate at this boundary: only a safe code token and
+                    # an already-sanitized detail cross into the turn outcome.
+                    failure_code = (
+                        response.error_code if is_safe_policy_code(response.error_code) else None
+                    )
+                    failure_detail = (
+                        response.error_detail
+                        if sanitize_provider_error_detail(response.error_detail)
+                        == response.error_detail
+                        else None
+                    )
                 break
             if is_blank_text(clean):
                 final_content = EMPTY_FINAL_RESPONSE_MESSAGE
@@ -930,6 +957,10 @@ class AgentRunner:
             stop_reason=stop_reason,
             error=error,
             failure_error_kind=failure_error_kind,
+            failure_reset_time=failure_reset_time,
+            failure_reset_timezone=failure_reset_timezone,
+            failure_code=failure_code,
+            failure_detail=failure_detail,
             tool_events=tool_events,
             had_injections=had_injections,
             pending_stream_content=pending_stream_content,

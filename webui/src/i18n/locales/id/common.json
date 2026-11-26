@@ -2569,7 +2569,11 @@
       "imageInputBody": "Permintaan ini berisi gambar. Periksa preset ini atau gunakan preset yang mendukung gambar.",
       "unknownTitle": "Permintaan ke penyedia model gagal",
       "bodyWithAttempt": "Dihentikan setelah {{attempts}} percobaan. Coba lagi nanti atau pilih model lain.",
-      "body": "Coba lagi nanti atau pilih model lain."
+      "body": "Coba lagi nanti atau pilih model lain.",
+      "policyRejectionTitle": "Penyedia model menolak permintaan ini",
+      "policyRejectionBody": "Kode alasan penyedia: {{code}}.",
+      "policyRejectionBodyWithDetail": "Kode alasan penyedia: {{code}}. {{detail}}",
+      "policyRejectionBodyNoCode": "Penyedia menolak permintaan ini karena kebijakan keamanan."
     }
   },
   "workspace": {

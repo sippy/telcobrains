@@ -131,6 +131,14 @@ export type StreamError =
       turnId?: string;
       errorKind?: string;
       attempts?: number;
+      /** Clean limit-reset clock time for a usage-limit failure (e.g. "1pm"). */
+      resetTime?: string;
+      /** IANA time zone for a usage-limit failure (e.g. "America/Vancouver"). */
+      resetTimezone?: string;
+      /** Exact provider policy-rejection code (e.g. "cyber_policy"), sanitized token. */
+      providerCode?: string;
+      /** Bounded, redacted plain-text provider rejection message. */
+      providerDetail?: string;
     };
 
 type ErrorHandler = (error: StreamError) => void;

@@ -1710,6 +1710,10 @@ export type InboundEvent =
       failure_error_kind?: string;
       failure_attempts?: number;
       failure_message?: string;
+      /** Exact provider policy-rejection code (e.g. "cyber_policy"), sanitized token. */
+      failure_code?: string;
+      /** Bounded, redacted plain-text provider rejection message. */
+      failure_detail?: string;
     } & InboundTurnMetadata)
   | ({
       event: "goal_status";
