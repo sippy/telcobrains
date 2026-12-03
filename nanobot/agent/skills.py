@@ -81,7 +81,8 @@ class SkillsLoader:
         if not base.exists():
             return []
         entries: list[dict[str, str]] = []
-        for skill_dir in base.iterdir():
+        # Filesystem iteration order can change on reinstall; skill order is part of the prompt prefix.
+        for skill_dir in sorted(base.iterdir(), key=lambda path: path.name):
             if not skill_dir.is_dir():
                 continue
             skill_file = skill_dir / "SKILL.md"

@@ -455,6 +455,40 @@ def test_plain_message_skips_explicit_skill_discovery(tmp_path: Path, monkeypatc
     assert loader.build_explicit_skill_runtime_context("Explain this project") is None
 
 
+def test_system_prompt_is_stable_across_skill_directory_orders(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace_skills = workspace / "skills"
+    builtin = tmp_path / "builtin"
+    for root in (workspace_skills, builtin):
+        for name in ("zulu", "alpha"):
+            _write_skill(root, name, metadata_json={"always": True}, body=f"{root.name} {name}")
+        for name in ("delta", "bravo"):
+            _write_skill(root, f"{root.name}-{name}")
+
+    original_iterdir = Path.iterdir
+    reverse = False
+
+    def iterdir(path):
+        entries = original_iterdir(path)
+        if path in (workspace_skills, builtin):
+            return iter(sorted(entries, key=lambda entry: entry.name, reverse=reverse))
+        return entries
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+
+    def build_prompt():
+        builder = ContextBuilder(workspace)
+        builder.skills = SkillsLoader(workspace, builtin_skills_dir=builtin)
+        return builder.build_system_prompt(channel="websocket")
+
+    before = build_prompt()
+    reverse = True
+    assert build_prompt() == before
+    assert before.index("### Skill: alpha") < before.index("### Skill: zulu")
+    assert "skills alpha" in before and "builtin alpha" not in before
+    assert before.index("**builtin-bravo**") < before.index("**builtin-delta**")
+
+
 @pytest.mark.parametrize("explicit", [False, True])
 def test_prompt_reads_skills_once_and_refreshes_on_next_build(
     tmp_path: Path, monkeypatch, explicit: bool,
