@@ -49,6 +49,9 @@ from nanobot.session.summary import (
     SUMMARY_CONTINUATION_TEXT,
     CompactorInputBudget,
     SessionSummaryCheckpoint,
+    append_archived_context_to_system,
+    render_archived_context_block,
+    replayed_tail_length,
 )
 from nanobot.utils.cancellation import shield_and_drain
 from nanobot.utils.helpers import (
@@ -295,8 +298,23 @@ class ContextCompactionState:
         consolidate_history: HistoryConsolidator,
         consolidate_provider_compaction: ProviderCompactionConsolidator | None,
         compactor_input_budget: CompactorInputBudget | None = None,
+        inherited_summary: str | None = None,
     ) -> ContextCompactionState:
-        """Create compaction state for a standalone runner transcript."""
+        """Create compaction state for a standalone runner transcript.
+
+        ``inherited_summary`` is the source task's saved summary the caller
+        has already rendered into the instruction prefix with the shared
+        checkpoint renderer (a follow-up child carries its source's summary
+        checkpoint). The transcript builder keeps the base prefix without
+        that block, so the first in-turn compaction replaces the inherited
+        summary instead of stacking a second block behind it: the latest
+        summary owns the whole context, exactly as in the source task's own
+        in-turn rendering. It is also carried as ``active_summary``: the raw
+        checkpoint fallback builds from non-system messages, so the inherited
+        summary — visible only in the instruction prefix — survives a
+        provider-native compaction only through the ``previous_summary``
+        carry.
+        """
         raw_messages = messages
         instruction_prefix: list[dict[str, Any]] = []
         for message in raw_messages:
@@ -304,29 +322,38 @@ class ContextCompactionState:
                 break
             instruction_prefix.append(dict(message))
 
+        base_prefix = deepcopy(instruction_prefix)
+        if inherited_summary is not None:
+            # Strip the exact block the shared renderer appended so the
+            # base is what every later summary transcript renders onto.
+            inherited_block = f"\n\n---\n\n{render_archived_context_block(inherited_summary)}"
+            for index in range(len(base_prefix) - 1, -1, -1):
+                content = base_prefix[index].get("content")
+                if isinstance(content, str):
+                    if content.endswith(inherited_block):
+                        base_prefix[index]["content"] = content[: -len(inherited_block)]
+                    break
+
         def build_summary_transcript(summary: str, _last_active: datetime) -> list[dict[str, Any]]:
             # The standalone runner has no stamped system prompt; the shared
             # stamp is accepted for a uniform builder signature and ignored.
-            archived_context = (
-                "[Archived Context Summary]\n\n"
-                "Previous conversation summary:\n"
-                f"{summary}"
-            )
-            prefix = deepcopy(instruction_prefix)
+            prefix = deepcopy(base_prefix)
             for index in range(len(prefix) - 1, -1, -1):
                 content = prefix[index].get("content")
                 if isinstance(content, str):
-                    prefix[index]["content"] = (
-                        f"{content}\n\n---\n\n{archived_context}"
-                    )
+                    prefix[index]["content"] = append_archived_context_to_system(content, summary)
                     return prefix
-            return [{"role": "system", "content": archived_context}, *prefix]
+            return [{"role": "system", "content": render_archived_context_block(summary)}, *prefix]
 
         return cls(
             raw_messages=raw_messages,
             accepted_messages=deepcopy(raw_messages),
             raw_accepted_boundary=len(raw_messages),
-            active_summary=None,
+            # The inherited summary is the active carry: the raw checkpoint
+            # fallback sees only non-system messages, so without this carry a
+            # provider-native compaction would drop the inherited context that
+            # lives only in the instruction prefix.
+            active_summary=inherited_summary,
             summary_transcript_builder=build_summary_transcript,
             consolidate_history=consolidate_history,
             consolidate_provider_compaction=consolidate_provider_compaction,
@@ -1367,6 +1394,17 @@ class ContextGovernor:
                 summary=summary,
                 transcript_boundary=summarized_through,
                 last_active=summary_last_active,
+                # Where the request-only continuation marker sat in this
+                # compacted request: after the protected tail, before the
+                # unsent delta, in model-facing replay units (the number of
+                # tail messages the follow-up child replays — filtered empty
+                # assistant turns and ``_command`` turns do not count). That is
+                # the child's own raw tail length (``create_child`` copies the
+                # model-facing history), so the anchor needs no coordinate
+                # translation at copy time and the marker always lands before
+                # the first delta message, never inside a tool pair. ``None``
+                # when no marker was inserted (fresh user delta).
+                continuation_boundary=replayed_tail_length(protected_tail) if continuation else None,
             )
         except (Exception, asyncio.CancelledError) as exc:
             await lifecycle.finished(

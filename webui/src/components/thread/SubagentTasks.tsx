@@ -246,14 +246,8 @@ export function SubagentTasksProvider({ client, sessionKey, token, enabled, live
             </HoverHint> : null}
           </div>
           {canStopSelected && stopError ? <p role="alert" className="px-5 pt-3 text-xs text-destructive">{stopError}</p> : null}
-          {selected && sessionKey ? <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-5">
-            {selected.state === "interrupted" || selected.error ? <div className="space-y-2 px-5 pb-4 text-sm">
-              {selected.state === "interrupted" ? <p className="text-muted-foreground">{t("thread.subagents.interruptedHelp")}</p> : null}
-              {selected.error ? <p role="alert" className="whitespace-pre-wrap break-words text-destructive">{selected.error}</p> : null}
-            </div> : null}
-            <SubagentThread key={`${sessionKey}:${selected.task_id}`} token={token} sessionKey={sessionKey}
-              task={selected} historyEnabled={historyEnabled} isStreaming={isActiveSubagentTask(selected)} />
-          </div> : null}
+            {selected && sessionKey ? <SubagentThread key={`${sessionKey}:${selected.task_id}`} token={token} sessionKey={sessionKey}
+              task={selected} historyEnabled={historyEnabled} isStreaming={isActiveSubagentTask(selected)} /> : null}
         </SheetContent>
       </Sheet>
   </TasksContext.Provider>;
@@ -292,17 +286,22 @@ export function SubagentTaskButton({ task, surface = "archive" }: { task: Observ
   const button = useRef<HTMLButtonElement | null>(null);
   const activity = surface === "activity";
   const completed = task.state === "done";
+    const model = (task.model ?? "").trim();
+    // Legacy rows carry no saved model; the cell is omitted rather than guessed from the parent.
+    const showModel = activity && model.length > 0;
   return <button type="button" data-subagent-id={task.task_id} data-subagent-surface={surface} ref={node => {
     context?.register(`${surface}:${task.task_id}`, node, button.current);
     button.current = node;
   }}
     onClick={(event) => context?.open(task, event.currentTarget)}
     className={activity
-      ? "grid min-h-11 min-w-0 flex-1 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2.5 gap-y-0.5 rounded-lg px-2 py-2 text-left text-[13px] leading-5 transition-colors duration-150 hover:bg-muted/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none sm:min-h-9 sm:grid-cols-[auto_minmax(0,1fr)_auto_auto] sm:py-1.5"
+      ? `grid min-h-11 min-w-0 flex-1 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2.5 gap-y-0.5 rounded-lg px-2 py-2 text-left text-[13px] leading-5 transition-colors duration-150 hover:bg-muted/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none sm:min-h-9 sm:py-1.5 ${showModel ? "sm:grid-cols-[auto_minmax(0,1fr)_minmax(0,auto)_auto_auto]" : "sm:grid-cols-[auto_minmax(0,1fr)_auto_auto]"}`
       : "col-span-full grid min-h-11 min-w-0 grid-cols-subgrid items-center gap-y-0.5 rounded-control py-2 text-left text-[13px] leading-5 hover:bg-muted/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-9 sm:py-1.5"}>
     <span className="col-start-1 row-start-1 self-center"><TaskStateIcon task={task} /></span>
     <span className={`col-start-2 row-start-1 min-w-0 line-clamp-2 break-words font-medium sm:line-clamp-none sm:truncate ${activity ? "" : "col-span-2 sm:col-span-1"}`}>{task.label}</span>
-    <span className={completed ? "sr-only" : `col-start-2 row-start-2 text-xs leading-4 text-muted-foreground sm:col-start-3 sm:row-start-1 ${activity ? "" : "col-span-2 sm:col-span-1"}`}>{t(`thread.subagents.states.${task.state}`)}</span>
-    <span className={`${activity ? "col-start-3 sm:col-start-4" : "col-start-4"} text-right text-xs tabular-nums text-muted-foreground sm:row-start-1 sm:min-w-[5ch] ${completed ? "row-start-1" : "row-start-2"}`}><TaskElapsed task={task} /></span>
+    {showModel ? <span title={model}
+      className="col-span-2 col-start-2 row-start-3 min-w-0 truncate font-mono text-[11px] leading-4 text-muted-foreground sm:col-span-1 sm:col-start-3 sm:row-start-1">{model}</span> : null}
+    <span className={completed ? "sr-only" : `col-start-2 row-start-2 text-xs leading-4 text-muted-foreground sm:row-start-1 ${activity ? (showModel ? "sm:col-start-4" : "sm:col-start-3") : "col-span-2 sm:col-start-3 sm:col-span-1"}`}>{t(`thread.subagents.states.${task.state}`)}</span>
+    <span className={`${activity ? (showModel ? "col-start-3 sm:col-start-5" : "col-start-3 sm:col-start-4") : "col-start-4"} text-right text-xs tabular-nums text-muted-foreground sm:row-start-1 sm:min-w-[5ch] ${completed ? "row-start-1" : "row-start-2"}`}><TaskElapsed task={task} /></span>
   </button>;
 }

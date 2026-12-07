@@ -143,6 +143,55 @@ describe("session-owned task UI", () => {
     expect(requestMutation).not.toHaveBeenCalled();
   });
 
+  it("shows the resolved child model on live and reloaded rows without inventing one for legacy rows", async () => {
+    const reloaded = task({ task_id: "reloaded", label: "Reloaded check", created_at: 101, model: "openai/gpt-5.2" });
+    vi.mocked(fetch).mockImplementation(async () => response([task(), reloaded]));
+    const user = userEvent.setup();
+    render(layout());
+    const list = await openTaskList(user);
+    // The reloaded (REST) row shows its resolved model next to status and elapsed time.
+    const reloadedRow = within(list).getByRole("button", { name: /Reloaded check openai\/gpt-5\.2 Running \d+s/ });
+    expect(within(reloadedRow).getByTitle("openai/gpt-5.2")).toBeInTheDocument();
+    // A legacy row without a model field keeps its existing layout, with no invented model.
+    const legacyRow = within(list).getByRole("button", { name: /Config check Running \d+s/ });
+    expect(legacyRow).not.toHaveTextContent("openai/gpt-5.2");
+    expect(within(legacyRow).queryByTitle("openai/gpt-5.2")).not.toBeInTheDocument();
+    // A live event observation carries the model to the running row.
+    emitTask(task({ revision: 2, model: "anthropic/claude-sonnet-4-5" }));
+    const liveRow = within(list).getByRole("button", { name: /Config check anthropic\/claude-sonnet-4-5 Running \d+s/ });
+    expect(within(liveRow).getByTitle("anthropic/claude-sonnet-4-5")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByTestId("subagent-task-tree")).not.toBeInTheDocument();
+  });
+
+  it("keeps the archive error status beside the title instead of overlapping it on desktop", async () => {
+    vi.mocked(fetch).mockImplementation(async () => response([
+      task({ state: "error", completed_at: 102, error: "Cannot read the file" }),
+    ]));
+    const user = userEvent.setup();
+    render(layout());
+    const archive = await openArchive(user);
+    const row = within(archive).getByRole("button", { name: /Config check Failed \d+s/ });
+    const status = within(row).getByText("Failed");
+    // Desktop status keeps its own third column next to the title (regression guard for the overlap).
+    expect(status).toHaveClass("sm:col-start-3", "sm:col-span-1", "sm:row-start-1");
+    expect(within(row).getByText("Config check")).not.toBe(status);
+  });
+
+  it("treats a blank model string as absent without dropping the snapshot", async () => {
+    const blank = task({ task_id: "blank", label: "Blank model check", created_at: 101, model: "" });
+    vi.mocked(fetch).mockImplementation(async () => response([task(), blank]));
+    const user = userEvent.setup();
+    render(layout());
+    const list = await openTaskList(user);
+    const row = within(list).getByRole("button", { name: /Blank model check Running \d+s/ });
+    expect(row).toBeInTheDocument();
+    expect(row).not.toHaveTextContent("openai/gpt-5.2");
+    expect(within(row).queryByTitle("")).not.toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByTestId("subagent-task-tree")).not.toBeInTheDocument();
+  });
+
   it("keeps collapsed task controls out of Tab order and allows typing without closing the drawer", async () => {
     const user = userEvent.setup();
     render(layout());

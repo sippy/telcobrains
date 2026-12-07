@@ -36,6 +36,8 @@ export function isSubagentTask(value: unknown): value is SubagentTaskSnapshot {
     && (value.completed_at === null || (typeof value.completed_at === "number" && Number.isFinite(value.completed_at)))
     && nullableText(value.origin_turn_id) && nullableText(value.origin_message_id)
     && nullableText(value.result) && nullableText(value.error) && nullableText(value.stop_reason)
+    // Blank model strings mean "absent"; the row hides the cell instead of rejecting the snapshot.
+    && (value.model === undefined || value.model === null || typeof value.model === "string")
     && typeof value.partial === "boolean"
     && Array.isArray(value.tool_events) && value.tool_events.every((entry: unknown) => isRecord(entry) && typeof entry.name === "string" && typeof entry.status === "string")
     && isRecord(value.receipts) && Object.values(value.receipts).every((entry) => typeof entry === "string" && ["accepted", "delivered", "undelivered"].includes(entry))

@@ -81,6 +81,7 @@ export interface SubagentTaskSnapshot {
   task_description: string;
   state: SubagentTaskState;
   phase: string;
+  model?: string | null;
   elapsed_seconds: number;
   iteration: number;
   tool_events: { name: string; status: string }[];

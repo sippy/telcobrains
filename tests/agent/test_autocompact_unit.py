@@ -580,6 +580,7 @@ class TestPrepareSession:
         assert summary == {
             "text": "Cold summary.",
             "last_active": fallback.isoformat(),
+            "continuation_boundary": None,
         }
 
     async def test_cold_path_tolerates_missing_last_active(self):
@@ -597,6 +598,7 @@ class TestPrepareSession:
         assert summary == {
             "text": "Cold summary.",
             "last_active": fallback.isoformat(),
+            "continuation_boundary": None,
         }
 
     async def test_cold_path_missing_text_returns_none(self):

@@ -49,6 +49,12 @@ from nanobot.security.workspace_access import (
     workspace_sandbox_status,
 )
 from nanobot.session.manager import Session, SessionManager, SessionPolicy
+from nanobot.session.sqlite_store import SessionConflictError
+from nanobot.session.summary import (
+    append_archived_context_to_system,
+    continuation_marker_message,
+    session_summary_from_metadata,
+)
 from nanobot.utils.cancellation import shield_and_drain
 from nanobot.utils.llm_runtime import LLMRuntime
 from nanobot.utils.prompt_templates import render_template
@@ -386,6 +392,38 @@ class SubagentManager:
             raise SubagentControlError("task unavailable")
         return status, child
 
+    @staticmethod
+    def _follow_up_hint(task_id: str) -> str:
+        return (
+            f"\nTask ID: {task_id}\n"
+            "Resume this run with subagent follow_up using that task_id: it continues "
+            "from the saved history and tool results with a fresh full iteration budget."
+        )
+
+    def follow_up_source(self, task_id: str, owner: str | None) -> SubagentStatus:
+        """Authorize a continuation without loading or exposing its transcript."""
+        status = self.check(task_id, owner)
+        if self.sessions is None:
+            raise SubagentControlError("follow-up requires saved task history")
+        if status.state in {"queued", "running"}:
+            raise SubagentControlError("task is still active; use send to give it a follow-up")
+        if status.state == "stopping":
+            raise SubagentControlError("task is still finalizing; try again shortly")
+        # A failed run may only be continued while its saved history is still
+        # addressable: check() above requires the child session for owned tasks,
+        # and create_child re-verifies the source at commit time.
+        resumable = status.state in {"done", "cancelled", "error"} or (
+            status.state == "incomplete" and status.stop_reason == "max_iterations"
+        )
+        if not resumable:
+            raise SubagentControlError(
+                "follow-up requires a completed, cancelled, failed, or iteration-limit task "
+                f"(current state: {status.state})"
+            )
+        if task_id in self._running_tasks:
+            raise SubagentControlError("task is still finalizing; try again shortly")
+        return status
+
     async def send(self, task_id: str, owner: str | None,
              message: str | None) -> SubagentMessageReceipt:
         """Accept a bounded follow-up only while execution is open."""
@@ -587,7 +625,7 @@ class SubagentManager:
         session_key: str | None, origin_message_id: str | None,
         temperature: float | None, workspace_scope: WorkspaceScope | None,
         runtime: LLMRuntime | None, *, announce: bool, origin_turn_id: str | None,
-        session_policy: SessionPolicy | None,
+        session_policy: SessionPolicy | None, continued_from_task_id: str | None,
     ) -> _SubagentTask:
         self.bus.admission.check()
         if runtime is None:
@@ -598,6 +636,11 @@ class SubagentManager:
         if self._closed or len(self._tasks) + self._admitting >= self.MAX_ACTIVE:
             raise SubagentControlError("subagent manager is closed or at task capacity")
         owner = session_key or f"{origin_channel}:{origin_chat_id}"
+        if continued_from_task_id is not None:
+            if self.sessions is None or (session_policy is not None and not session_policy.persist):
+                raise SubagentControlError("follow-up requires saved task history")
+            source = self.follow_up_source(continued_from_task_id, owner)
+            label = label or f"Follow-up: {source.label}"
         task_id = str(uuid.uuid4())
         status = SubagentStatus(
             task_id=task_id,
@@ -608,6 +651,9 @@ class SubagentManager:
             owner=owner,
             origin_message_id=origin_message_id,
             origin_turn_id=origin_turn_id,
+            model=runtime.model,
+            model_preset=runtime.model_preset,
+            continued_from_task_id=continued_from_task_id,
         )
         self._admitting += 1
         try:
@@ -615,6 +661,10 @@ class SubagentManager:
                 admission = asyncio.create_task(self.sessions.create(status, policy=session_policy))
                 try:
                     child = await shield_and_drain(admission)
+                except SessionConflictError as exc:
+                    if continued_from_task_id is None:
+                        raise
+                    raise SubagentControlError("source task history is unavailable") from exc
                 except asyncio.CancelledError:
                     if not admission.cancelled() and admission.exception() is None:
                         child = admission.result()
@@ -667,13 +717,14 @@ class SubagentManager:
         runtime: LLMRuntime | None = None,
         origin_turn_id: str | None = None,
         session_policy: SessionPolicy | None = None,
+        continued_from_task_id: str | None = None,
     ) -> str:
         """Start background work and route its terminal result to the parent."""
         try:
             record = await self._create_task(
                 task, label, origin_channel, origin_chat_id, session_key,
                 origin_message_id, temperature, workspace_scope, runtime, announce=True, origin_turn_id=origin_turn_id,
-                session_policy=session_policy,
+                session_policy=session_policy, continued_from_task_id=continued_from_task_id,
             )
         except SubagentControlError as exc:
             return ToolResult.error(f"Error: {exc}")
@@ -695,13 +746,14 @@ class SubagentManager:
         runtime: LLMRuntime | None = None,
         origin_turn_id: str | None = None,
         session_policy: SessionPolicy | None = None,
+        continued_from_task_id: str | None = None,
     ) -> str:
         """Wait for the same task lifecycle without a background notice."""
         try:
             record = await self._create_task(
                 task, label, origin_channel, origin_chat_id, session_key,
                 origin_message_id, temperature, workspace_scope, runtime, announce=False, origin_turn_id=origin_turn_id,
-                session_policy=session_policy,
+                session_policy=session_policy, continued_from_task_id=continued_from_task_id,
             )
         except SubagentControlError as exc:
             return ToolResult.error(f"Error: {exc}")
@@ -719,9 +771,25 @@ class SubagentManager:
             raise
         if record.status.state == "error":
             error = record.status.error or result
-            return ToolResult.error(error + (f"\nPartial result:\n{result}" if error != result else ""))
+            hint = (
+                self._follow_up_hint(record.status.task_id)
+                if self.sessions is not None and record.session.policy.persist
+                else ""
+            )
+            return ToolResult.error(
+                error + (f"\nPartial result:\n{result}" if error != result else "") + hint
+            )
         if record.status.state == "incomplete":
-            return ToolResult.error(f"Task incomplete ({record.status.stop_reason}).\n{result}")
+            hint = (
+                self._follow_up_hint(record.status.task_id)
+                if (
+                    record.status.stop_reason == "max_iterations"
+                    and self.sessions is not None
+                    and record.session.policy.persist
+                )
+                else ""
+            )
+            return ToolResult.error(f"Task incomplete ({record.status.stop_reason}).\n{result}{hint}")
         return result
 
     def _task_done(self, record: _SubagentTask, task: asyncio.Task[str]) -> None:
@@ -745,8 +813,6 @@ class SubagentManager:
 
     async def _save_transcript(self, record: _SubagentTask) -> None:
         if self.sessions is not None:
-            from nanobot.session.sqlite_store import SessionConflictError
-
             try:
                 await self.sessions.sessions.state.finish_turn(record.session)
             except SessionConflictError:
@@ -831,7 +897,44 @@ class SubagentManager:
         # Construct from the agent workspace; the bound scope below supplies the project cwd.
         tools = self._build_tools(tools_config=cfg, exec_manager=record.exec_manager)
         system_prompt = self._build_subagent_prompt(workspace=root)
+        # A follow-up child inherits its source task's saved summary
+        # checkpoint: render it at the same system-block position the source's
+        # in-turn pressure compaction used (one shared renderer), so the
+        # child's provider-ready prefix matches the source's warm requests
+        # instead of replaying the summary as a synthetic user message.
+        inherited_summary = session_summary_from_metadata(
+            record.session.metadata, fallback_last_active=record.session.updated_at,
+        )
+        if inherited_summary is not None:
+            system_prompt = append_archived_context_to_system(
+                system_prompt, inherited_summary["text"],
+            )
         history = record.session.get_history()
+        # Re-insert the in-turn request-only continuation marker so the
+        # child's provider-ready prefix matches the source's warm
+        # post-compaction request through the pending tool result. The anchor
+        # is the typed checkpoint metadata carried by the inherited summary —
+        # never inferred from summary text or a marker-shaped user message —
+        # and is absent for legacy/unmarked checkpoints.
+        #
+        # The runner persists the run transcript verbatim (both the mid-run
+        # checkpoint save and the final save copy the same list that formed
+        # the provider request), and it offers no request-only injection
+        # channel for an in-history position, so the marker projected on the
+        # first follow-up is persisted as a hidden tombstone. That tombstone
+        # replays verbatim in the model-facing history — it is part of the
+        # warm prefix, so dropping it would break the next projection — and
+        # ``continuation_marker_insert_index`` reports a replayed anchor (no
+        # insertion) when the anchor slot already holds a typed marker, so
+        # chained follow-ups replay it instead of inserting a second copy.
+        if inherited_summary is not None:
+            continuation_boundary = inherited_summary["continuation_boundary"]
+            if isinstance(continuation_boundary, int):
+                projection = record.session.continuation_marker_insert_index(
+                    continuation_boundary,
+                )
+                if projection.insert_at is not None:
+                    history.insert(projection.insert_at, continuation_marker_message())
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
             *history,
@@ -926,6 +1029,9 @@ class SubagentManager:
                 consolidate_provider_compaction=consolidate_provider_compaction,
                 compactor_input_budget=compactor_input_budget,
                 next_turn_input_reserve_tokens=self._next_turn_input_reserve_tokens,
+                inherited_summary=(
+                    inherited_summary["text"] if inherited_summary is not None else None
+                ),
                 events=events,
             ))
         finally:
@@ -945,6 +1051,7 @@ class SubagentManager:
                     checkpoint.summary,
                     insert_at=insert_at,
                     last_active=checkpoint.last_active,
+                    continuation_boundary=checkpoint.continuation_boundary,
                 )
         if result.stop_reason in {"error", "empty_final_response"}:
             final_result = result.error or "Error: subagent execution failed."

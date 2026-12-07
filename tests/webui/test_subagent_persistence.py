@@ -68,6 +68,72 @@ def gateway_for(manager, sessions, workspace):
 
 
 @pytest.mark.asyncio
+async def test_child_model_is_live_persisted_reloaded_and_legacy_absent(tmp_path):
+    manager, sessions, runtime = manager_with_storage(tmp_path / "agent", tmp_path / "sessions")
+    await sessions.state.get("websocket:parent")
+    preset_provider = MagicMock(spec=LLMProvider)
+    preset_provider.generation = GenerationSettings()
+    preset_runtime = LLMRuntime.capture(
+        preset_provider, "openai/gpt-5.2", context_window_tokens=128000, model_preset="fast",
+    )
+    manager.runner.run = AsyncMock(return_value=AgentRunResult(messages=[], final_content="Verified"))
+    try:
+        # Inherited parent runtime: the child records the resolved model, not the parent's guess.
+        await manager.run_inline("inspect", session_key="websocket:parent", runtime=runtime)
+        inherited, = manager.statuses_for_session("websocket:parent").values()
+        assert inherited.as_dict()["model"] == "test"
+        # Explicit preset: the resolved preset runtime's model wins over the parent's.
+        tool = SubagentTool(manager, resolve_model_preset=lambda preset: preset_runtime)
+        with request_context(RequestContext(
+            channel="websocket", chat_id="parent", session_key="websocket:parent",
+            runtime=runtime, can_receive_background_results=True,
+        )):
+            await tool.execute(action="create", task="preset child", wait=True, model_preset="fast")
+        preset_task = next(
+            status for status in manager.statuses_for_session("websocket:parent").values()
+            if status.task_description == "preset child"
+        )
+        assert preset_task.as_dict()["model"] == "openai/gpt-5.2"
+        # Follow-up reuses the source's saved preset, so the continuation records its resolved model.
+        with request_context(RequestContext(
+            channel="websocket", chat_id="parent", session_key="websocket:parent",
+            runtime=runtime, can_receive_background_results=True,
+        )):
+            await tool.execute(
+                action="follow_up", task_id=preset_task.task_id, message="Keep going", wait=True,
+            )
+        followup_task = next(
+            status for status in manager.statuses_for_session("websocket:parent").values()
+            if status.continued_from_task_id == preset_task.task_id
+        )
+        assert followup_task.as_dict()["model"] == "openai/gpt-5.2"
+        # Reloaded from storage after the runtime is gone: the model survives the round trip.
+        await manager.close()
+        manager, sessions, _ = manager_with_storage(tmp_path / "agent", tmp_path / "sessions")
+        assert manager.check(inherited.task_id, "websocket:parent").model == "test"
+        assert manager.check(preset_task.task_id, "websocket:parent").model == "openai/gpt-5.2"
+        assert manager.check(followup_task.task_id, "websocket:parent").model == "openai/gpt-5.2"
+        # Legacy metadata without a model key still loads, with no invented model.
+        legacy_id = "legacy-model"
+        legacy_status = SubagentStatus(
+            task_id=legacy_id, label=legacy_id, task_description=legacy_id, owner="websocket:parent",
+            started_at=0, finished_at=1, state="done", completed_at=1,
+        )
+        legacy_payload = SubagentSessions._payload(legacy_status)
+        del legacy_payload["model"]
+        await sessions.state.create_child(
+            "websocket:parent", SubagentSessions.key(legacy_id),
+            metadata={SESSION_TYPE_KEY: SUBAGENT.name, TASK_METADATA_KEY: legacy_payload},
+            content=legacy_id, policy=SessionPolicy(),
+        )
+        legacy = manager.check(legacy_id, "websocket:parent")
+        assert legacy.model is None
+        assert legacy.as_dict()["model"] is None
+    finally:
+        await manager.close()
+
+
+@pytest.mark.asyncio
 async def test_windowed_task_reads_limit_history_and_reconcile_active_work(tmp_path):
     manager, sessions, runtime = manager_with_storage(tmp_path / "agent", tmp_path / "sessions")
     await sessions.state.get("websocket:parent")

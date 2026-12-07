@@ -21,7 +21,14 @@ from nanobot.session.history_visibility import HIDDEN_HISTORY_META, is_hidden_hi
 from nanobot.session.image_attachments import replay_user_image_blocks
 from nanobot.session.location import SessionLocation
 from nanobot.session.message_content import message_text, text_history_blocks
-from nanobot.session.summary import SUMMARY_CONTINUATION_TEXT, is_summary_checkpoint
+from nanobot.session.summary import (
+    CONTINUATION_MARKER_KIND,
+    SUMMARY_CONTINUATION_TEXT,
+    is_continuation_marker,
+    is_empty_assistant_message,
+    is_summary_checkpoint,
+    session_summary_from_metadata,
+)
 from nanobot.session.types import PARENT_SESSION_KEY, SESSION_TYPE_KEY, SessionTypes
 from nanobot.utils.helpers import (
     estimate_message_tokens,
@@ -96,6 +103,22 @@ class SessionIdentity:
     policy: SessionPolicy
 
 
+@dataclass(frozen=True, slots=True)
+class ContinuationMarkerProjection:
+    """Outcome of projecting the in-turn continuation marker at a typed anchor.
+
+    ``insert_at`` is the model-facing ``get_history()`` position where the
+    canonical marker should be inserted, or ``None`` when no insertion happens.
+    ``replayed`` distinguishes the valid no-insertion outcome — a typed
+    tombstone already occupies the anchor slot and replays verbatim as part of
+    the warm provider prefix — from an invalid anchor (malformed, out of range,
+    or dropped by the replay start), where no marker is projected at all.
+    """
+
+    insert_at: int | None
+    replayed: bool = False
+
+
 @dataclass
 class Session:
     """Message history, runtime state, and metadata for one agent session."""
@@ -158,12 +181,21 @@ class Session:
         *,
         insert_at: int | None = None,
         last_active: datetime | None = None,
+        continuation_boundary: int | None = None,
     ) -> None:
         """Replace replay before a hidden boundary while preserving the transcript.
 
         ``last_active`` is the durable stamp carried by the summary
         checkpoint (shared with the in-turn summary rendering); it falls back
-        to the session's updated time.
+        to the session's updated time. ``continuation_boundary`` is the
+        in-turn continuation anchor in model-facing replay units (see
+        ``replayed_tail_length``): the number of protected-tail messages the
+        follow-up child replays before the unsent delta — the child's own raw
+        tail length, so no coordinate translation happens at copy time.
+        ``None`` when the request carried no marker. It is persisted atomically
+        with the checkpoint so a managed follow-up can project the marker at
+        the original boundary (``Session.continuation_marker_insert_index``),
+        replaying a persisted tombstone instead of inserting a second one.
         """
         boundary = len(self.messages) if insert_at is None else insert_at
         self.messages.insert(boundary, {
@@ -175,6 +207,7 @@ class Session:
         self.metadata["_last_summary"] = {
             "text": summary,
             "last_active": (last_active or self.updated_at).isoformat(),
+            "continuation_boundary": continuation_boundary,
         }
         self.last_archived = boundary
 
@@ -208,25 +241,93 @@ class Session:
         """Raw index of the message at position *position* of ``get_history()``.
 
         The scan applies the same trims and skips as the model-facing history
-        (head alignment to the first user turn, legal tool-pair start, command
-        and summary-checkpoint messages, empty assistant turns), so a position
-        in the model-facing transcript maps to the exact persisted message
-        that produced it. Valid for the default ``get_history()`` call (no
-        ``max_messages`` / ``max_tokens`` trimming); returns None when the
-        position falls outside the replayable tail.
+        (the shared replay-start decision — first-user alignment, or the
+        head anchor of an inherited summary boundary — plus legal tool-pair
+        start, command and summary-checkpoint messages, empty assistant turns),
+        so a position in the model-facing transcript maps to the exact
+        persisted message that produced it. Valid for the default
+        ``get_history()`` call (no ``max_messages`` / ``max_tokens`` trimming);
+        returns None when the position falls outside the replayable tail.
         """
         if position < 0:
             return None
         replayable = self.messages[self.last_archived:]
-        start = self._replay_start_index(replayable)
+        # Always the full replayable tail: the shared decision anchors an
+        # inherited summary boundary at its head, matching get_history().
+        start = self._replay_start(replayable, full_tail=True)
         seen = 0
         for offset, message in enumerate(replayable[start:], start=start):
-            if message.get("_command") or is_summary_checkpoint(message) or self._is_empty_assistant(message):
+            if (
+                message.get("_command")
+                or is_summary_checkpoint(message)
+                or self._is_empty_assistant(message)
+            ):
                 continue
             if seen == position:
                 return self.last_archived + offset
             seen += 1
         return None
+
+    def continuation_marker_insert_index(
+        self, continuation_boundary: int,
+    ) -> "ContinuationMarkerProjection":
+        """Project the in-turn continuation marker at the checkpoint's typed anchor.
+
+        ``continuation_boundary`` is the canonical replay-unit anchor
+        (``replayed_tail_length`` of the protected tail): the number of tail
+        messages the follow-up child replays before the unsent delta. A follow-up
+        child's raw transcript is exactly that replayed tail (``create_child``
+        deepcopies the model-facing history) followed by the delta, so the anchor
+        is the child's own tail length and the slot — the first message after it
+        — is the delta's head, never a position inside a tool call/result pair.
+        The anchor is invariant across chained copies (each copy is the same
+        model view) and is recomputed in the same unit by any in-turn
+        re-compaction, so no coordinate translation happens at copy time.
+
+        A compacted session keeps a leading hidden checkpoint entry at index 0;
+        the tail begins after it. The returned index is the model-facing
+        ``get_history()`` position (shared replay-start and skip rules), so the
+        marker lands exactly where the warm request carried it.
+        """
+        if (
+            not isinstance(continuation_boundary, int)
+            or isinstance(continuation_boundary, bool)
+            or continuation_boundary < 0
+        ):
+            return ContinuationMarkerProjection(insert_at=None)
+        replayable = self.messages[self.last_archived:]
+        if not replayable:
+            return ContinuationMarkerProjection(insert_at=None)
+        # The protected tail begins after the leading hidden checkpoint entry
+        # when the session was itself compacted; a fresh follow-up child has no
+        # such entry and the tail starts at index 0.
+        tail_start = 1 if is_summary_checkpoint(replayable[0]) else 0
+        tail_end = tail_start + continuation_boundary
+        if tail_end > len(replayable):
+            return ContinuationMarkerProjection(insert_at=None)
+        start = self._replay_start(replayable, full_tail=True)
+        if start > tail_end:
+            return ContinuationMarkerProjection(insert_at=None)
+        # A tombstone replayed from an earlier follow-up already occupies the
+        # anchor slot (the first message after the protected tail). That is a
+        # valid no-insertion outcome — the persisted marker replays verbatim as
+        # part of the warm provider prefix — and it is reported as ``replayed``
+        # rather than conflated with an invalid anchor below.
+        if tail_end < len(replayable) and is_continuation_marker(replayable[tail_end]):
+            return ContinuationMarkerProjection(insert_at=None, replayed=True)
+        # Model-facing position: replayed messages from the replay start through
+        # the protected tail (the shared skip rules; the tombstone replays).
+        seen = 0
+        for offset in range(start, tail_end):
+            message = replayable[offset]
+            if (
+                message.get("_command")
+                or is_summary_checkpoint(message)
+                or self._is_empty_assistant(message)
+            ):
+                continue
+            seen += 1
+        return ContinuationMarkerProjection(insert_at=seen)
 
     @staticmethod
     def _replay_start_index(messages: list[dict[str, Any]]) -> int:
@@ -240,15 +341,40 @@ class Session:
                 break
         return start + find_legal_message_start(messages[start:])
 
+    def _inherited_replay_boundary(self) -> bool:
+        """Whether the full replayable tail starts at an inherited summary boundary.
+
+        A follow-up child inherits its source task's committed summary as
+        typed metadata without the source's hidden checkpoint marker. Its full
+        tail is anchored at the head exactly as the marker anchors the source
+        session's tail: the inherited summary already carries the archived
+        context, so the retained leading assistant turns replay verbatim.
+        Ordinary sessions (no inherited summary) and slices that begin
+        mid-tail keep the legacy first-user alignment.
+        """
+        replayable = self.messages[self.last_archived:]
+        if not replayable or is_summary_checkpoint(replayable[0]):
+            return False
+        return session_summary_from_metadata(
+            self.metadata, fallback_last_active=self.updated_at,
+        ) is not None
+
+    def _replay_start(self, sliced: list[dict[str, Any]], *, full_tail: bool) -> int:
+        """Shared replay-start decision for history views and position mapping.
+
+        An inherited summary boundary anchors the full tail at its head
+        (verbatim replay); everything else — ordinary sessions, checkpointed
+        tails, and mid-tail slices — aligns to the first user turn as before.
+        """
+        if full_tail and self._inherited_replay_boundary():
+            return find_legal_message_start(sliced)
+        return self._replay_start_index(sliced)
+
     @staticmethod
     def _is_empty_assistant(message: dict[str, Any]) -> bool:
-        content = message.get("content", "")
-        return (
-            message.get("role") == "assistant"
-            and isinstance(content, str)
-            and not content.strip()
-            and not any(key in message for key in ("tool_calls", "reasoning_content", "thinking_blocks"))
-        )
+        # One shared predicate with the replay-unit anchor (summary.py): the
+        # same turn is dropped from replay in both places.
+        return is_empty_assistant_message(message)
 
     def _history(
         self, max_messages: int = 0, *, max_tokens: int = 0, extend_to_user: bool = False,
@@ -266,13 +392,29 @@ class Session:
             )
         sliced = replayable[start_idx:]
 
-        start = self._replay_start_index(sliced)
+        # Shared replay-start decision (also used by
+        # message_index_at_history_position): a follow-up child inherits its
+        # source's committed summary as typed metadata without the source's
+        # hidden checkpoint marker, so its full tail is anchored at the head
+        # exactly as the marker anchors it in the source session. Mid-tail
+        # slices (max_messages) keep the legacy alignment.
+        inherited_boundary = start_idx == 0 and self._inherited_replay_boundary()
+        start = self._replay_start(sliced, full_tail=start_idx == 0)
         if start:
             sliced = sliced[start:]
 
         out: list[dict[str, Any]] = []
         for message in sliced:
-            if message.get("_command") or is_summary_checkpoint(message):
+            # The persisted continuation-marker tombstone replays verbatim in
+            # the model- and text-facing views — it is part of the source's
+            # warm provider prefix and must stay in the model-facing history so
+            # chained follow-ups match byte-for-byte — but it is hidden from
+            # the public (user-visible) view, where no hidden marker may show.
+            if (
+                message.get("_command")
+                or is_summary_checkpoint(message)
+                or (view == "public" and is_continuation_marker(message))
+            ):
                 continue
             has_persisted_runtime_context = isinstance(
                 message.get(RUNTIME_CONTEXT_HISTORY_META),
@@ -320,6 +462,15 @@ class Session:
             if include_runtime_context and isinstance(marker, dict) and cast(dict[str, Any], marker).get("kind") == "internal_continuation":
                 # Attribution must distinguish persisted continuations from no-ID automation inputs.
                 entry[HIDDEN_HISTORY_META] = {"kind": "internal_continuation"}
+            elif include_runtime_context and is_continuation_marker(message):
+                # Keep the typed identity of a persisted continuation-marker
+                # tombstone across the model-facing view: follow-up children
+                # copy it verbatim (create_child deepcopies get_history()), and
+                # the typed presence check at the anchor slot deduplicates a
+                # second insertion against it. The provider's request sanitizer
+                # strips the internal key, so the wire payload is the bare
+                # user message, byte-identical to the warm request's marker.
+                entry[HIDDEN_HISTORY_META] = {"kind": CONTINUATION_MARKER_KIND}
             for key in ("tool_calls", "tool_call_id", "name", "reasoning_content", "thinking_blocks"):
                 if key in message:
                     entry[key] = message[key]
@@ -338,9 +489,12 @@ class Session:
 
             # Keep history aligned to the first visible user turn, except for a
             # deliberately assistant-leading verbatim tail: its checkpoint
-            # marker already carries the archived context, so dropping the
-            # retained leading assistant turns would lose replayed messages.
-            assistant_tail = is_summary_checkpoint(replayable[0]) and out[0]["role"] == "assistant"
+            # marker (or inherited summary boundary) already carries the
+            # archived context, so dropping the retained leading assistant
+            # turns would lose replayed messages.
+            assistant_tail = (
+                is_summary_checkpoint(replayable[0]) or inherited_boundary
+            ) and out[0]["role"] == "assistant"
             if not assistant_tail:
                 first_user = next((i for i, m in enumerate(kept) if m.get("role") == "user"), None)
                 if first_user is not None:

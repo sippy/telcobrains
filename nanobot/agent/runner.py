@@ -147,6 +147,11 @@ class AgentRunSpec:
     # full-prefix compaction behavior.
     compactor_input_budget: CompactorInputBudget | None = None
     next_turn_input_reserve_tokens: int = 0
+    # The source task's saved summary the caller rendered into the instruction
+    # prefix with the shared checkpoint renderer (a follow-up child inherits
+    # its source's summary checkpoint); in-turn compaction replaces it instead
+    # of stacking a second block behind it.
+    inherited_summary: str | None = None
 
 
 @dataclass(slots=True)
@@ -410,6 +415,7 @@ class AgentRunner:
             consolidate_history,
             spec.consolidate_provider_compaction,
             compactor_input_budget=spec.compactor_input_budget,
+            inherited_summary=spec.inherited_summary,
         )
 
     async def _run_core(

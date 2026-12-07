@@ -756,6 +756,7 @@ class AgentLoop:
             timezone=self.context.timezone or "UTC",
             workspace_sandbox=self.workspace_scopes.sandbox_status,
             runtime_control=runtime_control,
+            resolve_model_preset=self.runtime_resolver.resolve_preset,
         )
         loader = ToolLoader()
         registered = loader.load(ctx, self.tools)
@@ -2589,6 +2590,7 @@ class AgentLoop:
                     summary_checkpoint.summary,
                     insert_at=insert_at,
                     last_active=summary_checkpoint.last_active,
+                    continuation_boundary=summary_checkpoint.continuation_boundary,
                 )
 
         for message_index, message in enumerate(messages[skip:], start=skip):
@@ -2598,6 +2600,7 @@ class AgentLoop:
                 session.commit_summary_checkpoint(
                     summary_checkpoint.summary,
                     last_active=summary_checkpoint.last_active,
+                    continuation_boundary=summary_checkpoint.continuation_boundary,
                 )
 
             entry = persisted_message(message)
@@ -2657,6 +2660,7 @@ class AgentLoop:
             session.commit_summary_checkpoint(
                 summary_checkpoint.summary,
                 last_active=summary_checkpoint.last_active,
+                continuation_boundary=summary_checkpoint.continuation_boundary,
             )
         if turn_latency_ms is not None and last_assistant_idx is not None:
             session.messages[last_assistant_idx]["latency_ms"] = int(turn_latency_ms)
