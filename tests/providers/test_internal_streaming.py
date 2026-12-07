@@ -385,7 +385,7 @@ async def test_chat_parse_failure_waits_for_all_live_deltas(chat_sdk, first_bad)
         assert not task.done()
         assert callbacks == [
             ("tool", {"index": [0], "call_id": "bad", "name": "bad_tool", "arguments_delta": "{}"}),
-            ("content", "later"), ("thinking", "thought"),
+            ("thinking", "thought"), ("content", "later"),
             ("tool", {"index": 1, "call_id": "good", "name": "tool", "arguments_delta": "{}"}),
         ]
         stream.release.set()
@@ -602,9 +602,9 @@ async def test_chat_sdk_normal_deltas_usage_and_tool_metadata(chat_sdk):
         on_thinking_delta=thinking, on_tool_call_delta=tool,
     )
     assert callbacks == [
-        ("content", "hello "), ("thinking", "think "),
+        ("thinking", "think "), ("content", "hello "),
         ("tool", {"index": 0, "call_id": "call_1", "name": "write_file", "arguments_delta": '{"path":'}),
-        ("content", "world"), ("thinking", "more"),
+        ("thinking", "more"), ("content", "world"),
         ("tool", {"index": 0, "call_id": "", "name": "", "arguments_delta": '"a.txt"}'}),
         ("tool", {"index": 1, "call_id": "call_1", "name": "read_file", "arguments_delta": '{"path":"b.txt"}'}),
     ]
@@ -652,7 +652,7 @@ async def test_chat_sdk_mistral_thinking_and_legacy_function_call(chat_sdk):
         on_thinking_delta=thinking, on_tool_call_delta=tool,
     )
     assert callbacks == [
-        ("content", "hello"), ("thinking", "ponder"),
+        ("thinking", "ponder"), ("content", "hello"),
         ("tool", {"index": 0, "call_id": "", "name": "old_tool", "arguments_delta": '{"n":'}),
         ("tool", {"index": 0, "call_id": "", "name": "", "arguments_delta": "1}"}),
     ]
@@ -661,6 +661,159 @@ async def test_chat_sdk_mistral_thinking_and_legacy_function_call(chat_sdk):
     assert len(result.tool_calls) == 1
     assert result.tool_calls[0].name == "old_tool" and result.tool_calls[0].arguments == {"n": 1}
     assert result.usage is not None and result.usage.total_tokens == 6
+    assert stream.closed
+
+
+@pytest.mark.parametrize("alias", ["reasoning_content", "reasoning"], ids=["reasoning_content", "reasoning"])
+async def test_chat_mixed_delta_emits_thinking_before_content(chat_sdk, alias):
+    """One SSE delta carrying a reasoning tail and the first content token
+    must invoke the thinking callback before the content callback, so the
+    runner does not reopen a Worked segment after content has started."""
+    stream = _ControlledChatStream([
+        _chat_event({alias: ".", "content": "I"}),
+        _chat_event({"content": " found it."}),
+        _chat_event({}, finish="stop", usage={"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}),
+    ])
+    provider, _ = chat_sdk([stream])
+    callbacks = []
+
+    async def content(value):
+        callbacks.append(("content", value))
+
+    async def thinking(value):
+        callbacks.append(("thinking", value))
+
+    async def tool(value):
+        callbacks.append(("tool", value))
+
+    result = await provider.chat_stream(
+        [{"role": "user", "content": "work"}], on_content_delta=content,
+        on_thinking_delta=thinking, on_tool_call_delta=tool,
+    )
+    assert callbacks == [
+        ("thinking", "."),
+        ("content", "I"),
+        ("content", " found it."),
+    ]
+    assert result.finish_reason == "stop"
+    assert result.content == "I found it."
+    assert result.reasoning_content == "."
+    assert not result.tool_calls
+    assert stream.closed
+
+
+async def test_chat_split_frames_keep_existing_delta_order(chat_sdk):
+    """Distinct frames must keep their original relative order: only a delta
+    carrying both reasoning and content is re-sequenced."""
+    stream = _ControlledChatStream([
+        _chat_event({"content": "a"}),
+        _chat_event({"reasoning_content": "b"}),
+        _chat_event({"reasoning": "c"}),
+        _chat_event({"content": "d"}),
+        _chat_event({}, finish="stop"),
+    ])
+    provider, _ = chat_sdk([stream])
+    callbacks = []
+
+    async def content(value):
+        callbacks.append(("content", value))
+
+    async def thinking(value):
+        callbacks.append(("thinking", value))
+
+    result = await provider.chat_stream(
+        [{"role": "user", "content": "work"}], on_content_delta=content,
+        on_thinking_delta=thinking,
+    )
+    assert callbacks == [
+        ("content", "a"), ("thinking", "b"), ("thinking", "c"), ("content", "d"),
+    ]
+    assert result.finish_reason == "stop"
+    assert result.content == "ad"
+    assert result.reasoning_content == "bc"
+    assert stream.closed
+
+
+async def test_chat_mixed_delta_tool_callbacks_stay_after_text(chat_sdk):
+    stream = _ControlledChatStream([
+        _chat_event({
+            "reasoning_content": "tail", "content": "start",
+            "tool_calls": [{
+                "index": 0, "id": "call_9", "type": "function",
+                "function": {"name": "run", "arguments": '{"x":1'},
+            }],
+        }),
+        _chat_event({"tool_calls": [{"index": 0, "function": {"arguments": "}"}}]}),
+        _chat_event({}, finish="tool_calls"),
+    ])
+    provider, _ = chat_sdk([stream])
+    callbacks = []
+
+    async def content(value):
+        callbacks.append(("content", value))
+
+    async def thinking(value):
+        callbacks.append(("thinking", value))
+
+    async def tool(value):
+        callbacks.append(("tool", value))
+
+    result = await provider.chat_stream(
+        [{"role": "user", "content": "work"}], on_content_delta=content,
+        on_thinking_delta=thinking, on_tool_call_delta=tool,
+    )
+    assert callbacks == [
+        ("thinking", "tail"), ("content", "start"),
+        ("tool", {"index": 0, "call_id": "call_9", "name": "run", "arguments_delta": '{"x":1'}),
+        ("tool", {"index": 0, "call_id": "", "name": "", "arguments_delta": "}"}),
+    ]
+    assert result.finish_reason == "tool_calls"
+    assert result.content == "start" and result.reasoning_content == "tail"
+    assert len(result.tool_calls) == 1
+    assert (result.tool_calls[0].id, result.tool_calls[0].name, result.tool_calls[0].arguments) == (
+        "call_9", "run", {"x": 1})
+    assert stream.closed
+
+
+@pytest.mark.parametrize("alias", ["reasoning_content", "reasoning"], ids=["reasoning_content", "reasoning"])
+async def test_runner_mixed_delta_closes_reasoning_before_content(chat_sdk, alias):
+    """The reasoning segment must close before answer text starts and must not
+    be reopened afterwards when one delta carries both."""
+    stream = _ControlledChatStream([
+        _chat_event({alias: ".", "content": "I"}),
+        _chat_event({"content": " found it."}),
+        _chat_event({}, finish="stop"),
+    ])
+    provider, _ = chat_sdk([stream])
+    events = []
+
+    class Hook(AgentHook):
+        def wants_streaming(self):
+            return True
+
+        async def on_stream(self, context, delta):
+            events.append(("content", delta))
+
+        async def emit_reasoning(self, reasoning_content):
+            if reasoning_content:
+                events.append(("reasoning", reasoning_content))
+
+        async def emit_reasoning_end(self):
+            events.append(("reasoning_end", None))
+
+    result = await AgentRunner().run(AgentRunSpec(
+        initial_messages=[{"role": "user", "content": "work"}],
+        tools=ToolRegistry(),
+        runtime=LLMRuntime.capture(provider, "synthetic", context_window_tokens=128_000),
+        max_iterations=1, max_tool_result_chars=1_000, hook=Hook(),
+        consolidate_history=failed_test_consolidator,
+    ))
+    assert result.stop_reason == "completed"
+    assert result.final_content == "I found it."
+    # Exact segment order: reasoning opens, closes, then content streams —
+    # no reasoning event may follow the first content chunk.
+    assert events[:3] == [("reasoning", "."), ("reasoning_end", None), ("content", "I")]
+    assert not any(kind == "reasoning" for kind, _ in events[2:])
     assert stream.closed
 
 

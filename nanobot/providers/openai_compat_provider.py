@@ -1741,15 +1741,11 @@ class OpenAICompatProvider(LLMProvider):
                         completed |= bool(chunk.choices[0].finish_reason)
                         delta_obj = chunk.choices[0].delta
                         raw_delta_content = getattr(delta_obj, "content", None)
-                        if on_content_delta:
-                            # Mistral streams content as a list of {"type":"thinking",
-                            # ...} + {"type":"text",...} blocks. Extract just the
-                            # text portion before invoking the callback so callers
-                            # never see non-string content.
-                            text = self._extract_text_content(raw_delta_content)
-                            if text:
-                                await _emit_chat_delta(on_content_delta, text)
                         if on_thinking_delta:
+                            # A single SSE delta can carry both a reasoning tail and
+                            # the first content token. Emit the thinking first so the
+                            # runner closes the reasoning segment before answer text
+                            # starts; content-first would reopen it.
                             reasoning = getattr(delta_obj, "reasoning_content", None) or getattr(
                                 delta_obj, "reasoning", None,
                             )
@@ -1760,6 +1756,14 @@ class OpenAICompatProvider(LLMProvider):
                                 r_text = self._extract_thinking_content(raw_delta_content)
                             if r_text:
                                 await _emit_chat_delta(on_thinking_delta, r_text)
+                        if on_content_delta:
+                            # Mistral streams content as a list of {"type":"thinking",
+                            # ...} + {"type":"text",...} blocks. Extract just the
+                            # text portion before invoking the callback so callers
+                            # never see non-string content.
+                            text = self._extract_text_content(raw_delta_content)
+                            if text:
+                                await _emit_chat_delta(on_content_delta, text)
                         if on_tool_call_delta:
                             for idx, tool_delta in enumerate(
                                 getattr(delta_obj, "tool_calls", None) or []
