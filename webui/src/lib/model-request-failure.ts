@@ -5,7 +5,7 @@ export interface ModelRequestFailureDetails {
   attempts?: number;
   /** Clean limit-reset clock time for a usage-limit failure (e.g. "1pm"). */
   resetTime?: string;
-  /** IANA time zone for a usage-limit failure (e.g. "America/Vancouver"). */
+  /** IANA time zone for a usage-limit failure (e.g. "Etc/UTC"). */
   resetTimezone?: string;
   /** Exact provider policy-rejection code (e.g. "cyber_policy"), sanitized token. */
   providerCode?: string;

@@ -171,7 +171,7 @@ async def test_attach_fields_carry_usage_limit_reset_details() -> None:
                 "reason": "model_request_failed",
                 "failure_error_kind": "usage_limit",
                 "failure_reset_time": "1pm",
-                "failure_reset_timezone": "America/Vancouver",
+                "failure_reset_timezone": "Etc/UTC",
             },
         }
     }
@@ -185,7 +185,7 @@ async def test_attach_fields_carry_usage_limit_reset_details() -> None:
         "reason": "model_request_failed",
         "failure_error_kind": "usage_limit",
         "failure_reset_time": "1pm",
-        "failure_reset_timezone": "America/Vancouver",
+        "failure_reset_timezone": "Etc/UTC",
     }
 
 
@@ -193,9 +193,9 @@ async def test_attach_fields_drop_unvalidated_reset_details() -> None:
     sessions = MagicMock()
     sessions.state.read_metadata = AsyncMock(side_effect=lambda key: sessions.read_session_metadata(key))
     for failure_error_kind, reset_time, reset_timezone in (
-        ("usage_limit", "13pm", "America/Vancouver"),
+        ("usage_limit", "13pm", "Etc/UTC"),
         ("usage_limit", "1pm", "Not/AZone"),
-        ("connection", "1pm", "America/Vancouver"),
+        ("connection", "1pm", "Etc/UTC"),
     ):
         sessions.read_session_metadata.return_value = {
             "metadata": {

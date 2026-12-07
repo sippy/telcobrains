@@ -859,14 +859,14 @@ describe("useNanobotStream", () => {
       fake.emit("chat-usage-limit", {
         event: "turn_end", chat_id: "chat-usage-limit", turn_id: "limit-turn",
         outcome: "failed", failure_kind: "model", failure_error_kind: "usage_limit",
-        failure_reset_time: "1pm", failure_reset_timezone: "America/Vancouver",
+        failure_reset_time: "1pm", failure_reset_timezone: "Etc/UTC",
       });
     });
     expect(result.current.streamError).toMatchObject({
       kind: "model_request_failed",
       errorKind: "usage_limit",
       resetTime: "1pm",
-      resetTimezone: "America/Vancouver",
+      resetTimezone: "Etc/UTC",
     });
   });
 
@@ -909,21 +909,21 @@ describe("useNanobotStream", () => {
       fake.emit("chat-limit-recovery", {
         event: "turn_end", chat_id: "chat-limit-recovery", turn_id: "limit-turn",
         outcome: "failed", failure_kind: "model", failure_error_kind: "usage_limit",
-        failure_reset_time: "1pm", failure_reset_timezone: "America/Vancouver",
+        failure_reset_time: "1pm", failure_reset_timezone: "Etc/UTC",
       });
     });
     expect(result.current.streamError).toMatchObject({
       kind: "model_request_failed",
       errorKind: "usage_limit",
       resetTime: "1pm",
-      resetTimezone: "America/Vancouver",
+      resetTimezone: "Etc/UTC",
     });
     act(() => {
       fake.emit("chat-limit-recovery", {
         event: "recovery_state", chat_id: "chat-limit-recovery",
         recovery_id: "limit-recovery-1", status: "awaiting_user",
         reason: "model_request_failed", failure_error_kind: "usage_limit",
-        failure_reset_time: "1pm", failure_reset_timezone: "America/Vancouver",
+        failure_reset_time: "1pm", failure_reset_timezone: "Etc/UTC",
       });
     });
     // The recovery surface replaces the transient stream error, but must
@@ -936,7 +936,7 @@ describe("useNanobotStream", () => {
       reason: "model_request_failed",
       failure_error_kind: "usage_limit",
       failure_reset_time: "1pm",
-      failure_reset_timezone: "America/Vancouver",
+      failure_reset_timezone: "Etc/UTC",
     });
   });
 
@@ -953,7 +953,7 @@ describe("useNanobotStream", () => {
         recovery_state: {
           recovery_id: "limit-recovery-1", status: "awaiting_user",
           reason: "model_request_failed", failure_error_kind: "usage_limit",
-          failure_reset_time: "1pm", failure_reset_timezone: "America/Vancouver",
+          failure_reset_time: "1pm", failure_reset_timezone: "Etc/UTC",
         },
       });
     });
@@ -964,7 +964,7 @@ describe("useNanobotStream", () => {
       reason: "model_request_failed",
       failure_error_kind: "usage_limit",
       failure_reset_time: "1pm",
-      failure_reset_timezone: "America/Vancouver",
+      failure_reset_timezone: "Etc/UTC",
     });
   });
 

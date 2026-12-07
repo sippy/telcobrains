@@ -1,7 +1,6 @@
 """Regression: a carried summary prefix re-renders with its committed stamp.
 
-2026-12 gateway incident shape (second/repeated pressure compaction): after
-the first in-turn context-pressure compaction commits a summary with one
+After the first in-turn context-pressure compaction commits a summary with one
 stable ``last_active`` stamp, a later pressure compaction in the same turn
 must re-render that already-committed summary as the carried prefix. The
 carried rendering had to reuse the committed checkpoint stamp: a fresh

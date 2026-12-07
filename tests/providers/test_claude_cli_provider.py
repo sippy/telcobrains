@@ -231,24 +231,22 @@ def _usage(input_tokens: int, cache_read: int, output_tokens: int) -> dict[str, 
 
 
 def test_context_tokens_comes_from_latest_individual_call() -> None:
-    # A multi-call turn (observed shape: two Sonnet calls of 99,765 and 100,540
-    # logical input tokens; the terminal result aggregates them to 200,305).
+    # Two calls contribute to billing; only the latest sizes the context meter.
     parsed = _ParsedStream()
-    parsed.ingest(_assistant_record(message_id="msg_1", usage=_usage(265, 99500, 12)))
-    parsed.ingest(_assistant_record(message_id="msg_2", usage=_usage(40, 100500, 10)))
-    parsed.ingest(_result_record(usage=_usage(305, 200000, 22)))
+    parsed.ingest(_assistant_record(message_id="msg_1", usage=_usage(110, 900, 7)))
+    parsed.ingest(_assistant_record(message_id="msg_2", usage=_usage(20, 1030, 9)))
+    parsed.ingest(_result_record(usage=_usage(130, 1930, 16)))
 
     usage = _build_response_with(parsed).usage
     assert usage is not None
     # The terminal aggregate keeps its input/output/cache accounting...
-    assert usage.input_tokens == 200305
-    assert usage.output_tokens == 22
-    assert usage.cache_read_tokens == 200000
-    # ...while the context meter is sized by the latest call (100,540) and can
-    # no longer be pegged by the 200,305 aggregate on a 200k window.
-    assert usage.context_tokens == 100540
+    assert usage.input_tokens == 2060
+    assert usage.output_tokens == 16
+    assert usage.cache_read_tokens == 1930
+    # Context usage is not cumulative.
+    assert usage.context_tokens == 1050
     # The WebUI meter reads this field from the per-turn usage projection.
-    assert usage.to_turn_dict()["context_tokens"] == 100540
+    assert usage.to_turn_dict()["context_tokens"] == 1050
 
 
 def test_context_tokens_uses_smaller_latest_call_after_compaction() -> None:
@@ -323,8 +321,7 @@ def test_context_tokens_ignores_partials_and_duplicate_reemissions() -> None:
 def _multi_call_fake_body() -> str:
     """A fake CLI body: a two-call turn with partials and the aggregate result.
 
-    The per-call logical inputs (99,765 and 100,540) sum to the terminal
-    aggregate (200,305) — the observed Sonnet shape that pegs the 200k meter.
+    The terminal result aggregates both calls.
     """
     records = [
         {"type": "system", "subtype": "init"},
@@ -342,9 +339,9 @@ def _multi_call_fake_body() -> str:
                 "role": "assistant",
                 "content": [{"type": "text", "text": "first"}],
                 "usage": {
-                    "input_tokens": 265,
-                    "output_tokens": 12,
-                    "cache_read_input_tokens": 99500,
+                    "input_tokens": 110,
+                    "output_tokens": 7,
+                    "cache_read_input_tokens": 900,
                     "cache_creation_input_tokens": 0,
                 },
             },
@@ -356,9 +353,9 @@ def _multi_call_fake_body() -> str:
                 "role": "assistant",
                 "content": [{"type": "text", "text": "final"}],
                 "usage": {
-                    "input_tokens": 40,
-                    "output_tokens": 10,
-                    "cache_read_input_tokens": 100500,
+                    "input_tokens": 20,
+                    "output_tokens": 9,
+                    "cache_read_input_tokens": 1030,
                     "cache_creation_input_tokens": 0,
                 },
             },
@@ -369,9 +366,9 @@ def _multi_call_fake_body() -> str:
             "is_error": False,
             "result": "final",
             "usage": {
-                "input_tokens": 305,
-                "output_tokens": 22,
-                "cache_read_input_tokens": 200000,
+                "input_tokens": 130,
+                "output_tokens": 16,
+                "cache_read_input_tokens": 1930,
                 "cache_creation_input_tokens": 0,
             },
         },
@@ -395,11 +392,11 @@ async def test_multi_call_turn_meter_uses_latest_call_context(tmp_path, monkeypa
     assert response.finish_reason == "stop"
     usage = response.usage
     assert usage is not None
-    assert usage.input_tokens == 200305
-    assert usage.output_tokens == 22
+    assert usage.input_tokens == 2060
+    assert usage.output_tokens == 16
     turn = usage.to_turn_dict()
-    assert turn["prompt_tokens"] == 200305
-    assert turn["context_tokens"] == 100540
+    assert turn["prompt_tokens"] == 2060
+    assert turn["context_tokens"] == 1050
 
 
 def test_classify_failure_detects_auth_without_leaking_payloads() -> None:
@@ -920,7 +917,7 @@ async def test_cancellation_tears_down_promptly_with_live_quiet_cli(tmp_path, mo
 
 
 # End-to-end with a fake CLI emitting lines that exceed asyncio's 64 KiB
-# subprocess pipe reader limit (the production failure mode of 2026-11-30).
+# subprocess pipe reader limit.
 
 _ASSISTANT_LINE = '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"%s"}]}}\n'
 
@@ -1100,7 +1097,7 @@ async def test_usage_limit_result_maps_to_usage_limit_with_clean_reset(
         fake,
         _error_record_fake_body(
             _usage_limit_record(
-                "You\\u0027ve hit your 5-hour limit \u00b7 resets 1pm (America/Vancouver)",
+                "You\\u0027ve hit your 5-hour limit \u00b7 resets 1pm (Etc/UTC)",
             )
         ),
     )
@@ -1114,9 +1111,9 @@ async def test_usage_limit_result_maps_to_usage_limit_with_clean_reset(
     assert LLMProvider.is_transient_response(response) is False
     # Clean, validated display fields only.
     assert response.error_reset_time == "1pm"
-    assert response.error_reset_timezone == "America/Vancouver"
+    assert response.error_reset_timezone == "Etc/UTC"
     assert "1pm" in response.content
-    assert "America/Vancouver" in response.content
+    assert "Etc/UTC" in response.content
     # The raw diagnostic is never forwarded.
     for fragment in ("5-hour", "You\'ve hit", "usage_limit_reached", "first_party"):
         assert fragment not in response.content
@@ -1126,12 +1123,12 @@ async def test_usage_limit_result_maps_to_usage_limit_with_clean_reset(
     "result_text",
     [
         "You\\u0027ve hit your limit",
-        "You\\u0027ve hit your limit - resets 25pm (America/Vancouver)",
+        "You\\u0027ve hit your limit - resets 25pm (Etc/UTC)",
         "You\\u0027ve hit your limit - resets 1pm (Mars/Olympus)",
         "You\\u0027ve hit your limit - resets 1pm (America)",
-        "You\\u0027ve hit your limit - resets 1 pm (America/Vancouver)",
-        "You\\u0027ve hit your limit - resets 1:5pm (America/Vancouver)",
-        "You\\u0027ve hit your limit - resets 12:60pm (America/Vancouver)",
+        "You\\u0027ve hit your limit - resets 1 pm (Etc/UTC)",
+        "You\\u0027ve hit your limit - resets 1:5pm (Etc/UTC)",
+        "You\\u0027ve hit your limit - resets 12:60pm (Etc/UTC)",
         "You\\u0027ve hit your limit - resets 1pm (a/b/c/d)",
     ],
 )
@@ -1151,7 +1148,7 @@ async def test_usage_limit_without_valid_reset_falls_back_to_safe_message(
     assert response.error_reset_timezone is None
     assert response.content == USAGE_LIMIT_MESSAGE
     # No partial or guessed reset details leak into the message.
-    for fragment in ("1pm", "25pm", "America/Vancouver", "Mars"):
+    for fragment in ("1pm", "25pm", "Etc/UTC", "Mars"):
         assert fragment not in response.content
 
 
@@ -1194,7 +1191,7 @@ async def test_usage_limit_error_is_never_retried_in_persistent_mode(
         fake,
         _error_record_fake_body(
             _usage_limit_record(
-                "You\\u0027ve hit your 5-hour limit \u00b7 resets 1pm (America/Vancouver)",
+                "You\\u0027ve hit your 5-hour limit \u00b7 resets 1pm (Etc/UTC)",
             )
         ),
     )
@@ -1224,15 +1221,15 @@ async def test_usage_limit_error_is_never_retried_in_persistent_mode(
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
-        ("You\'ve hit your 5-hour limit · resets 1pm (America/Vancouver)", ("1pm", "America/Vancouver")),
+        ("You\'ve hit your 5-hour limit · resets 1pm (Etc/UTC)", ("1pm", "Etc/UTC")),
         ("resets 12am (UTC)", ("12am", "UTC")),
         ("resets 3:30pm (America/Argentina/Buenos_Aires)", ("3:30pm", "America/Argentina/Buenos_Aires")),
-        ("resets 25pm (America/Vancouver)", None),
-        ("resets 0pm (America/Vancouver)", None),
+        ("resets 25pm (Etc/UTC)", None),
+        ("resets 0pm (Etc/UTC)", None),
         ("resets 1pm (Mars/Olympus)", None),
         ("resets 1pm (America)", None),
         ("resets 1pm (a/b/c/d)", None),
-        ("resets 1pm (America/Van couver)", None),
+        ("resets 1pm (Etc/Bad Zone)", None),
         ("no reset information", None),
         ("", None),
     ],

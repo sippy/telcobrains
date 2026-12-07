@@ -160,7 +160,7 @@ describe("RecoveryNotice", () => {
           reason: "model_request_failed",
           failure_error_kind: "usage_limit",
           failure_reset_time: "1pm",
-          failure_reset_timezone: "America/Vancouver",
+          failure_reset_timezone: "Etc/UTC",
         }}
         onContinue={vi.fn().mockResolvedValue(undefined)}
         onDismiss={vi.fn().mockResolvedValue(undefined)}
@@ -168,7 +168,7 @@ describe("RecoveryNotice", () => {
     );
     expect(screen.getByRole("alert")).toHaveTextContent("Model provider usage limit reached");
     expect(screen.getByRole("alert")).toHaveTextContent(
-      "It resets at 1pm (America/Vancouver). Try again after it resets.",
+      "It resets at 1pm (Etc/UTC). Try again after it resets.",
     );
   });
 

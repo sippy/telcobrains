@@ -176,12 +176,12 @@ async def test_usage_limit_error_surfaces_clean_reset_details():
     provider = MagicMock(spec=LLMProvider)
     provider.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(
         content="Claude Code has reached the usage limit for your plan. "
-                "It resets at 1pm (America/Vancouver). Try again after it resets.",
+                "It resets at 1pm (Etc/UTC). Try again after it resets.",
         finish_reason="error",
         error_kind="usage_limit",
         error_should_retry=False,
         error_reset_time="1pm",
-        error_reset_timezone="America/Vancouver",
+        error_reset_timezone="Etc/UTC",
     ))
     tools = MagicMock()
     tools.get_definitions.return_value = []
@@ -198,7 +198,7 @@ async def test_usage_limit_error_surfaces_clean_reset_details():
     assert result.stop_reason == "error"
     assert result.failure_error_kind == "usage_limit"
     assert result.failure_reset_time == "1pm"
-    assert result.failure_reset_timezone == "America/Vancouver"
+    assert result.failure_reset_timezone == "Etc/UTC"
 
 
 @pytest.mark.asyncio

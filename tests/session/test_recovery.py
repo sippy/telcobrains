@@ -905,15 +905,15 @@ async def test_usage_limit_failure_keeps_its_public_kind_on_the_recovery_state(
 @pytest.mark.parametrize(
     ("failure_error_kind", "reset_time", "reset_timezone", "expected"),
     [
-        ("usage_limit", "1pm", "America/Vancouver", {"failure_reset_time": "1pm", "failure_reset_timezone": "America/Vancouver"}),
-        ("usage_limit", "3:30pm", "America/Vancouver", {"failure_reset_time": "3:30pm", "failure_reset_timezone": "America/Vancouver"}),
-        ("usage_limit", "13pm", "America/Vancouver", {}),
+        ("usage_limit", "1pm", "Etc/UTC", {"failure_reset_time": "1pm", "failure_reset_timezone": "Etc/UTC"}),
+        ("usage_limit", "3:30pm", "Etc/UTC", {"failure_reset_time": "3:30pm", "failure_reset_timezone": "Etc/UTC"}),
+        ("usage_limit", "13pm", "Etc/UTC", {}),
         ("usage_limit", "1pm", "Not/AZone", {}),
         ("usage_limit", "1pm", None, {}),
-        ("usage_limit", None, "America/Vancouver", {}),
-        ("rate_limit", "1pm", "America/Vancouver", {}),
-        ("connection", "1pm", "America/Vancouver", {}),
-        (None, "1pm", "America/Vancouver", {}),
+        ("usage_limit", None, "Etc/UTC", {}),
+        ("rate_limit", "1pm", "Etc/UTC", {}),
+        ("connection", "1pm", "Etc/UTC", {}),
+        (None, "1pm", "Etc/UTC", {}),
     ],
 )
 async def test_model_failure_recovery_carries_validated_usage_limit_reset_details(
@@ -974,7 +974,7 @@ async def test_usage_limit_reset_details_survive_restart_and_reconnect(tmp_path:
         failure_kind="model",
         failure_error_kind="usage_limit",
         failure_reset_time="1pm",
-        failure_reset_timezone="America/Vancouver",
+        failure_reset_timezone="Etc/UTC",
     )
 
     # Reopen the workspace as a restarted gateway: the notice must be
@@ -991,7 +991,7 @@ async def test_usage_limit_reset_details_survive_restart_and_reconnect(tmp_path:
     assert public_state["status"] == "awaiting_user"
     assert public_state["failure_error_kind"] == "usage_limit"
     assert public_state["failure_reset_time"] == "1pm"
-    assert public_state["failure_reset_timezone"] == "America/Vancouver"
+    assert public_state["failure_reset_timezone"] == "Etc/UTC"
 
 
 @pytest.mark.asyncio

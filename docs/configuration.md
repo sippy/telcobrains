@@ -2580,11 +2580,11 @@ By default, compaction calls (context-pressure compaction, provider-native local
 ```json
 {
   "providers": {
-    "custom": { "apiBase": "http://localhost:8082/v1", "apiKey": "local" }
+    "custom": { "apiBase": "https://inference.example.com/v1", "apiKey": "<your-api-key>" }
   },
   "modelPresets": {
     "compactor": {
-      "model": "lfm3-1.7b-int8",
+      "model": "<served-model-id>",
       "provider": "custom",
       "maxTokens": 2048,
       "contextWindowTokens": 16384

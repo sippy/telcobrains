@@ -1,14 +1,7 @@
 """Regression: subagent follow_up renders the saved summary in the system prefix.
 
-2026-01 SGLang incident shape: a subagent task ran for over an hour and
-compacted mid-turn under context pressure. Its warm requests carried the saved
-summary inside the system prompt
-(``base + "\\n\\n---\\n\\n[Archived Context Summary]..."``) and a
-``[system + summary + tail]`` provider prompt-cache prefix of ~161k tokens.
-The follow_up child instead replayed the summary as a synthetic user message
-(``Previous task context (saved summary):``) after a plain system prompt, so
-the child's first request diverged from the warm prefix at message 2 and only
-~2.7% of the cached prefix (system + tools) was reused.
+A follow-up must render the saved summary in the same system block as its
+source. Replaying it as a user message breaks the shared cache prefix.
 
 Fix under test (deterministic, offline provider capture, no live model
 traffic):
@@ -49,7 +42,7 @@ traffic):
 
 Pinned:
 
-1. Incident shape (six file tool rounds, the pending delta ending in a large
+1. Regression case (six file tool rounds, the pending delta ending in a large
    file result): compacted source -> follow_up: the child's first request
    system block is byte-identical to the source's post-compaction warm
    request; no synthetic summary user message; the tail replays exactly
@@ -229,13 +222,11 @@ def _wire_divergence(a: list[dict], b: list[dict]) -> int | None:
     return None if len(a) == len(b) else limit
 
 
-# The 2026-01 incident's pending delta ended in a large file result (the
-# warm prefix was ~161k tokens); the marker must restore the prefix through
-# that result, not merely across a short tail.
+# Use a large final result to exercise marker restoration across a long tail.
 _LARGE_FILE_RESULT = "deployment-manifest:\n" + "x" * 4_000 + "\nlaunch code: violet"
 
 
-def _install_incident_cost_model(monkeypatch) -> None:
+def _install_test_cost_model(monkeypatch) -> None:
     """Tool result = 170, everything else = 10, budget 1000: with six file
     rounds the 6th request (1100) is the first to exceed the budget, so the
     compaction's pending delta is the large 6th file result."""
@@ -259,7 +250,7 @@ def _file_tool_response(call_id: str, name: str) -> LLMResponse:
 
 def _install_fake_subagent_tools(monkeypatch) -> None:
     """Control the subagent's tool results: five small ones, then the large
-    file result (the incident's pending delta).
+    file result (the pending delta).
 
     ``ToolDispatch`` calls the resolved tool object's ``execute`` directly
     (bypassing ``ToolRegistry.execute``), so the instance method is wrapped.
@@ -290,13 +281,13 @@ def _install_fake_subagent_tools(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_follow_up_renders_saved_summary_in_system_prefix(tmp_path, monkeypatch):
-    """Incident shape: six file rounds, large pending result, follow_up.
+    """Regression case: six file rounds, large pending result, follow_up.
 
     The marker must restore the provider-ready prefix through the large
     pending file result (byte-for-byte), after a non-trivial protected tail —
     not just across a short or empty tail.
     """
-    _install_incident_cost_model(monkeypatch)
+    _install_test_cost_model(monkeypatch)
     _install_fake_subagent_tools(monkeypatch)
     child = MagicMock(spec=LLMProvider, provider_name="local")
     child.can_resume_conversation_state.return_value = False

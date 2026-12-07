@@ -196,7 +196,7 @@ async def test_delivery_carries_usage_limit_reset_details_on_completion() -> Non
         "error",
         failure_error_kind="usage_limit",
         failure_reset_time="1pm",
-        failure_reset_timezone="America/Vancouver",
+        failure_reset_timezone="Etc/UTC",
     )
 
     await delivery.complete(
@@ -212,7 +212,7 @@ async def test_delivery_carries_usage_limit_reset_details_on_completion() -> Non
     assert seen[0].failure_kind == "model"
     assert seen[0].failure_error_kind == "usage_limit"
     assert seen[0].failure_reset_time == "1pm"
-    assert seen[0].failure_reset_timezone == "America/Vancouver"
+    assert seen[0].failure_reset_timezone == "Etc/UTC"
     assert bus.outbound_size == 0
 
 

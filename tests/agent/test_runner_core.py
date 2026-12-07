@@ -1365,7 +1365,7 @@ async def test_interrupted_output_ownership_survives_persistence_and_later_check
 
 
 def _tool_call_markup(name="exec", parameter="command", value="ls -la") -> str:
-    """Structural twin of the 2026-12-03 incident's literal final content.
+    """Synthetic final response containing literal tool markup.
 
     One well-formed native tool-call block (tag tokens are built with unicode
     escapes so a literal block never enters this source file).

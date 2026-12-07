@@ -5887,13 +5887,13 @@ describe("ThreadShell", () => {
         failure_kind: "model",
         failure_error_kind: "usage_limit",
         failure_reset_time: "1pm",
-        failure_reset_timezone: "America/Vancouver",
+        failure_reset_timezone: "Etc/UTC",
       });
     });
 
     const banner = await screen.findByRole("alert");
     expect(banner).toHaveTextContent("Model provider usage limit reached");
-    expect(banner).toHaveTextContent("It resets at 1pm (America/Vancouver).");
+    expect(banner).toHaveTextContent("It resets at 1pm (Etc/UTC).");
     // The raw CLI diagnostic is never forwarded to the UI.
     expect(banner).not.toHaveTextContent("5-hour limit");
     expect(banner).not.toHaveTextContent("You\u0027ve hit");

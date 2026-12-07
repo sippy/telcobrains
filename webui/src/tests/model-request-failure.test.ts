@@ -23,10 +23,10 @@ describe("model request failure copy", () => {
 
   it("reports the usage-limit reset time and zone from clean fields only", () => {
     expect(resolveModelRequestFailureCopy(
-      { errorKind: "usage_limit", resetTime: "1pm", resetTimezone: "America/Vancouver" },
+      { errorKind: "usage_limit", resetTime: "1pm", resetTimezone: "Etc/UTC" },
       i18n.t,
     ).body).toBe(
-      "The provider account has reached its subscription usage limit. It resets at 1pm (America/Vancouver). Try again after it resets.",
+      "The provider account has reached its subscription usage limit. It resets at 1pm (Etc/UTC). Try again after it resets.",
     );
   });
 

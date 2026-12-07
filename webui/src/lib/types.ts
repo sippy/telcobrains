@@ -1752,7 +1752,7 @@ export type InboundEvent =
       failure_attempts?: number;
       /** Clean limit-reset clock time for a usage-limit failure (e.g. "1pm"). */
       failure_reset_time?: string;
-      /** IANA time zone for a usage-limit failure (e.g. "America/Vancouver"). */
+      /** IANA time zone for a usage-limit failure (e.g. "Etc/UTC"). */
       failure_reset_timezone?: string;
       failure_message?: string;
       /** Exact provider policy-rejection code (e.g. "cyber_policy"), sanitized token. */

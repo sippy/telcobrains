@@ -1,9 +1,7 @@
 """Regression: post-compaction system prompt stays byte-identical at turn boundaries.
 
-2026-12 WebUI incident shape: a session runs an in-turn context_pressure
-compaction inside turn 1; the in-turn requests stay cache-warm, but the next
-fresh user turn (same on-disk session) re-cached only the system prompt up to
-the ``[Archived Context Summary]`` section.
+A new user turn must retain the same cached system prefix as the preceding
+in-turn compaction.
 
 Root cause: the in-turn post-compaction request rendered the replacement
 summary into the system prompt stamped with the compaction moment

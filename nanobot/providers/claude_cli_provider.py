@@ -196,7 +196,7 @@ _NATIVE_SESSION_UUID_RE = re.compile(
 )
 _MAX_TAIL_RECORDS = 16
 _TAIL_SCAN_BYTES = 1 * 1024 * 1024
-# The CLI reports the usage-limit reset as e.g. "resets 1pm (America/Vancouver)".
+# The CLI reports the usage-limit reset as e.g. "resets 1pm (Etc/UTC)".
 # Accept only that exact shape: a 12-hour clock (optional :mm) and an IANA zone
 # name; both parts are validated before use.
 _RESET_DETAILS_PATTERN = re.compile(

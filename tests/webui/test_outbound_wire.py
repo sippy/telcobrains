@@ -62,13 +62,13 @@ def test_encode_recovery_state_omits_absent_optional_fields() -> None:
 @pytest.mark.parametrize(
     ("failure_error_kind", "reset_time", "reset_timezone"),
     [
-        ("usage_limit", "1pm", "America/Vancouver"),
+        ("usage_limit", "1pm", "Etc/UTC"),
         ("usage_limit", "1pm", None),
-        ("usage_limit", None, "America/Vancouver"),
+        ("usage_limit", None, "Etc/UTC"),
         ("usage_limit", None, None),
-        ("rate_limit", "1pm", "America/Vancouver"),
-        ("connection", "1pm", "America/Vancouver"),
-        (None, "1pm", "America/Vancouver"),
+        ("rate_limit", "1pm", "Etc/UTC"),
+        ("connection", "1pm", "Etc/UTC"),
+        (None, "1pm", "Etc/UTC"),
     ],
 )
 def test_encode_recovery_state_scopes_reset_details_to_usage_limit(
@@ -222,7 +222,7 @@ def test_encode_turn_end_carries_usage_limit_reset_details() -> None:
             failure_kind="model",
             failure_error_kind="usage_limit",
             failure_reset_time="1pm",
-            failure_reset_timezone="America/Vancouver",
+            failure_reset_timezone="Etc/UTC",
             failure_message="Model provider request failed.",
         ),
         {WEBUI_TURN_METADATA_KEY: "turn-9"},
@@ -230,7 +230,7 @@ def test_encode_turn_end_carries_usage_limit_reset_details() -> None:
 
     assert payload["failure_error_kind"] == "usage_limit"
     assert payload["failure_reset_time"] == "1pm"
-    assert payload["failure_reset_timezone"] == "America/Vancouver"
+    assert payload["failure_reset_timezone"] == "Etc/UTC"
 
     # Ordinary failures carry no reset details at all.
     plain = encode_turn_end(
