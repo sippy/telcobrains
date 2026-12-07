@@ -522,6 +522,12 @@ class OpenAICompatProvider(LLMProvider):
         self._responses_failures: dict[str, int] = {}
         self._responses_tripped_at: dict[str, float] = {}
 
+    @property
+    def is_local(self) -> bool:
+        """Trusted local-route declaration: the provider's config spec marks a
+        local deployment, or its resolved endpoint is loopback/private."""
+        return self._is_local
+
     def _build_client(self) -> None:
         import httpx
 

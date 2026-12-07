@@ -57,7 +57,9 @@ class ResponseSourceEvent(AgentEvent):
     content: str | None = None
 
 
-CompactionReason = Literal["idle", "context_pressure", "manual", "provider_native"]
+CompactionReason = Literal[
+    "idle", "context_pressure", "manual", "provider_native", "background",
+]
 
 
 @dataclass(frozen=True)

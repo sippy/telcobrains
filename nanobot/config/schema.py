@@ -124,6 +124,49 @@ class CompactorConfig(Base):
             "minVerbatimTailTokens", "min_verbatim_tail_tokens",
         ),
     )
+    # Opt-in background (asynchronous) idle compaction backend. When enabled,
+    # idle-eligible sessions are compacted by a background job that never
+    # holds the session/turn lock across the compactor RPC. It requires an
+    # explicit separate compactor route (``model_override``) so inference can
+    # never fall back to the primary or another model.
+    background_enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("backgroundEnabled", "background_enabled"),
+        serialization_alias="backgroundEnabled",
+    )
+    # Global hard cap on admitted background compactions: running jobs plus
+    # queued (admitted, not yet started) jobs, enforced before any job's
+    # coroutine/task is created. Queued work is additionally bounded
+    # one-per-session.
+    background_max_concurrency: int = Field(
+        default=2,
+        ge=1,
+        validation_alias=AliasChoices(
+            "backgroundMaxConcurrency", "background_max_concurrency",
+        ),
+        serialization_alias="backgroundMaxConcurrency",
+    )
+
+    @model_validator(mode="after")
+    def _require_explicit_compactor_for_background(self) -> "CompactorConfig":
+        # Save-time (coarse) gate: the route must be a *named* preset that is not
+        # the session's own primary ("default"). This is deliberately weaker than
+        # the strict runtime gate, ``AgentLoop.background_route_authorized`` (used
+        # by ``background_compaction_runtime_for_session``), which re-checks the
+        # *resolved* route and fails closed unless it is one explicit, separate,
+        # same-host loopback endpoint (no fallback chain, no remote, no
+        # same-as-primary). Keeping the two distinct means an enabled toggle can
+        # never be silently active on an ineligible route: either this save is
+        # rejected, or the runtime refuses to run and leaves the session alone.
+        if self.background_enabled and (
+            not self.model_override or self.model_override == "default"
+        ):
+            raise ValueError(
+                "compactor.backgroundEnabled requires a separate local compactor "
+                "route via compactor.modelOverride that names a real preset and "
+                "is not the primary 'default'"
+            )
+        return self
 
 
 class ProviderAPIConfig(Base):

@@ -8,6 +8,7 @@
   "agents.defaults.provider_retry_mode",
   "agents.defaults.tool_hint_max_length",
   "agents.defaults.compactor.model_override",
+  "agents.defaults.compactor.background_enabled",
   "agents.defaults.compactor.next_turn_input_reserve_tokens",
   "agents.defaults.compactor.min_verbatim_tail_tokens",
   "agents.defaults.dream.enabled",

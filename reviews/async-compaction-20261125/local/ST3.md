@@ -1,0 +1,5 @@
+# ST3 review — accepted for local integration, PARK
+
+Submitted dab1e4a2bbe136df1beb81e4cb73a3f001683149, base 93ecc240b, merged fddf6366afab84ee4fe56d1482a896a59e6a5089, annotated tag st/async-compaction-20261125/local/ST3-reviewed. Verified catalogue and localized label/help, inherited restart-required settings response, and independently ran 105 passing background-compaction and runtime-settings tests. The frontend settings tests and typecheck were reported green; browser end-to-end and live pilot were not independently verified. Save-time validation is coarse: a named but ineligible route can be saved; runtime fails closed and help describes the constraint. Default remains Off.
+
+Verified clean tracked/untracked state and tag retrieval. Unlinked only the temporary shared dependency symlink; preserved recognized ignored caches under the run root, retired the worktree, and verified absence on disk and in Git. Allocated footprint 1960675840 bytes, below the base budget. No owned jobs reported, no push, live setting change, or deployment. Parked at local acceptance; a live pilot needs explicit authorization.

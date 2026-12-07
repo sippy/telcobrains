@@ -39,6 +39,7 @@ from nanobot.llm_usage.types import LLMUsage
 from nanobot.providers.base import LLMProvider, LLMResponse, ProviderConversationState
 from nanobot.providers.conversation_state import ProviderConversationStateController
 from nanobot.runtime_context import public_history_messages
+from nanobot.secrets.scrub import scrub_durable
 from nanobot.session.manager import Session, SessionManager
 from nanobot.session.message_content import history_message_text
 from nanobot.session.summary import (
@@ -246,21 +247,21 @@ class MemoryStore:
         return self.read_file(self.memory_file)
 
     def write_memory(self, content: str) -> None:
-        self.memory_file.write_text(content, encoding="utf-8")
+        self.memory_file.write_text(scrub_durable(content), encoding="utf-8")
 
 
     def read_soul(self) -> str:
         return self.read_file(self.soul_file)
 
     def write_soul(self, content: str) -> None:
-        self.soul_file.write_text(content, encoding="utf-8")
+        self.soul_file.write_text(scrub_durable(content), encoding="utf-8")
 
 
     def read_user(self) -> str:
         return self.read_file(self.user_file)
 
     def write_user(self, content: str) -> None:
-        self.user_file.write_text(content, encoding="utf-8")
+        self.user_file.write_text(scrub_durable(content), encoding="utf-8")
 
     def get_memory_context(self) -> str:
         """Return long-term memory formatted for context injection."""
@@ -322,6 +323,8 @@ class MemoryStore:
     def _append_history_record(self, content: str, *, session_key: str | None = None) -> int:
         """Persist already sanitized, bounded content without rewriting chunk edges."""
         ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+        # The history journal is durable: redact any tracked secret value or key.
+        content = scrub_durable(content)
         # Cursor allocation and the append must be atomic: concurrent writers
         # could otherwise read the same current cursor and emit duplicates.
         with self._append_lock:
@@ -669,6 +672,8 @@ class MemoryStore:
         chunk_size = min(max(1, limit), _HISTORY_ENTRY_HARD_CAP - 1_000)
         # Clean the complete text first: a thinking block may span chunk boundaries.
         formatted = strip_think(self._format_messages(public_history_messages(messages)))
+        # The raw archive (chunks and checkpoint) is durable: redact tracked values.
+        formatted = scrub_durable(formatted)
         chunks = [
             formatted[start:start + chunk_size]
             for start in range(0, len(formatted), chunk_size)
@@ -703,7 +708,7 @@ class MemoryStore:
             f"[RAW] {len(messages)} messages\n"
             f"{self._format_messages(public_history_messages(messages))}"
         )
-        return self._normalize_history_entry(checkpoint, max_chars=limit)
+        return self._normalize_history_entry(scrub_durable(checkpoint), max_chars=limit)
 
 
     @staticmethod
@@ -1035,6 +1040,7 @@ class MemoryArchiver:
         no_tool_contract: bool = False,
         persist: bool = True,
         telemetry: CompactionCallTelemetry | None = None,
+        allow_raw_fallback: bool = True,
     ) -> str | None:
         """Archive a captured session prefix without mutating the session.
 
@@ -1043,6 +1049,9 @@ class MemoryArchiver:
         passes ``[]`` (with ``no_tool_contract``) so the request offers no
         tool calls at all. ``persist`` controls the history journal exactly
         as in :meth:`archive`, so dry runs can discard their result.
+        ``allow_raw_fallback=False`` is the strict contract used by the
+        background route: a summarizer that cannot produce a summary fails
+        the call instead of publishing a locally built raw checkpoint.
         """
         messages = [
             message for message in session.messages[session.last_archived:archive_end]
@@ -1057,6 +1066,8 @@ class MemoryArchiver:
         previous_summary = session_summary["text"] if session_summary else None
 
         if input_token_budget <= 0:
+            if not allow_raw_fallback:
+                return None
             logger.debug(
                 "Memory archive has no safe input budget for {}; raw-dumping",
                 session.key,
@@ -1080,6 +1091,8 @@ class MemoryArchiver:
             messages=messages,
         ).get_text_history()
         if not archive_history or history[-len(archive_history):] != archive_history:
+            if not allow_raw_fallback:
+                return None
             logger.debug(
                 "Memory archive cannot replay the full chunk for {}; raw-dumping",
                 session.key,
@@ -1115,6 +1128,7 @@ class MemoryArchiver:
             no_tool_contract=no_tool_contract,
             persist=persist,
             telemetry=telemetry,
+            allow_raw_fallback=allow_raw_fallback,
         )
 
 
@@ -1315,6 +1329,7 @@ class Consolidator:
         no_tool_contract: bool = False,
         persist: bool = True,
         telemetry: CompactionCallTelemetry | None = None,
+        allow_raw_fallback: bool = True,
     ) -> str | None:
         """Summarize the exact transcript prefix already accepted by the model."""
         source_messages = [
@@ -1345,6 +1360,7 @@ class Consolidator:
             no_tool_contract=no_tool_contract,
             persist=persist,
             telemetry=telemetry,
+            allow_raw_fallback=allow_raw_fallback,
         )
         if summary is None:
             return None
@@ -1437,6 +1453,7 @@ class Consolidator:
         no_tool_contract: bool = False,
         persist: bool = True,
         telemetry: CompactionCallTelemetry | None = None,
+        allow_raw_fallback: bool = True,
     ) -> str | None:
         """Archive one captured session range through the shared Memory path."""
         return await self.archiver.archive_session(
@@ -1448,6 +1465,7 @@ class Consolidator:
             no_tool_contract=no_tool_contract,
             persist=persist,
             telemetry=telemetry,
+            allow_raw_fallback=allow_raw_fallback,
         )
 
     def _session_replay_wrapper(self, session: Session, summary: str) -> list[dict[str, Any]]:
@@ -1782,6 +1800,7 @@ class Consolidator:
         no_tool_contract: bool = False,
         persist: bool = True,
         telemetry: CompactionCallTelemetry | None = None,
+        allow_raw_fallback: bool = True,
     ) -> str | None:
         """Run the summarizer for a planned compaction at the plan's exact boundary.
 
@@ -1812,6 +1831,7 @@ class Consolidator:
             plan.session, archive_end=plan.archive_end, runtime=runtime, tools=tools,
             no_tool_contract=no_tool_contract,
             persist=persist, telemetry=telemetry,
+            allow_raw_fallback=allow_raw_fallback,
         )
 
     async def _run_stages(

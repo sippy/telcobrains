@@ -581,6 +581,10 @@
           "label": "Summary length",
           "help": "Character limit for tool activity summaries.\n\nMaximum number of characters shown in a tool activity summary."
         },
+        "agents_defaults_compactor_background_enabled": {
+          "label": "Background compaction",
+          "help": "Compacts idle sessions in the background on a separate local (loopback) compactor route, so a summary never holds the session.\n\nSet a dedicated compactor route in the Compaction model field first: it must be one explicit separate local route. The session's own primary model, a remote endpoint, or a fallback chain is rejected (fail-closed) and the session is left unarchived.\n\nSaved immediately; the background loop starts on the next gateway restart. Off keeps the current idle, manual, and dry-run compaction exactly as-is."
+        },
         "agents_defaults_compactor_model_override": {
           "label": "Compaction model",
           "help": "Model preset that summarizes compacted context. The session keeps its own model.\n\nLeave unset to compact with the session's active model."
@@ -2015,6 +2019,12 @@
           "succeeded": "Context compacted on the provider's server",
           "failed": "Failed to compact context on the provider's server",
           "cancelled": "Context compaction cancelled on the provider's server"
+        },
+        "background": {
+          "started": "Compacting context in the background",
+          "succeeded": "Context compacted in the background",
+          "failed": "Background context compaction failed",
+          "cancelled": "Background context compaction did not finish"
         }
       },
       "cancelled": "Context compaction cancelled",

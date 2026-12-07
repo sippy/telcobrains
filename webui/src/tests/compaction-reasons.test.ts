@@ -12,7 +12,7 @@ function history(events: unknown[]) {
 }
 
 describe("compaction reason wire to history projection", () => {
-  it.each(["idle", "context_pressure", "manual", "provider_native"] as const)(
+  it.each(["idle", "context_pressure", "manual", "provider_native", "background"] as const)(
     "preserves explicit %s through phase updates and rehydration", (reason) => {
       const start = { ...base, phase: "started", reason };
       const finish = { ...base, phase: "succeeded", reason, turn_seq: 3, created_at_ms: 456 };

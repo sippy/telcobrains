@@ -478,6 +478,12 @@ def is_safe_policy_code(value: object) -> bool:
 class LLMProvider(ABC):
     """Base class for LLM providers."""
 
+    # Trusted local-route declaration. The base value fails closed: only a
+    # provider that positively declares a local deployment (from its trusted
+    # configuration or resolved endpoint) is eligible for routes that require
+    # a separate local model (e.g. the background compaction route).
+    is_local: bool = False
+
     _CHAT_RETRY_DELAYS = (1, 2, 4)
     _PERSISTENT_MAX_DELAY = 60
     _PERSISTENT_IDENTICAL_ERROR_LIMIT = 10

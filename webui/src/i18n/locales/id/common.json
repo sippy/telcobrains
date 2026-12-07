@@ -551,6 +551,10 @@
         "agents_defaults_max_tool_result_chars": {"label": "Panjang hasil", "help": "Batas karakter tiap hasil alat yang dikirim ke model.\n\nMembatasi keluaran alat yang disertakan dalam konteks model."},
         "agents_defaults_provider_retry_mode": {"label": "Terus mencoba", "help": "Ulangi setelah kesalahan yang dapat dipulihkan; nonaktifkan untuk percobaan standar.\n\nMencoba kembali permintaan ke model saat terjadi kesalahan sementara. Nonaktifkan untuk membatasi jumlah percobaan ulang."},
         "agents_defaults_tool_hint_max_length": {"label": "Panjang ringkasan", "help": "Batas karakter ringkasan aktivitas alat.\n\nPanjang maksimum petunjuk singkat aktivitas alat."},
+        "agents_defaults_compactor_background_enabled": {
+          "label": "Pemadatan latar belakang",
+          "help": "Memadatkan sesi idle di latar belakang melalui rute pemadat lokal (loopback) yang terpisah, sehingga ringkasan tidak pernah menahan sesi.\n\nPertama, atur rute pemadat khusus di kolom Model pemadatan: harus berupa rute lokal eksplisit dan terpisah. Model utama sesi, endpoint jarak jauh, atau rantai fallback akan ditolak (fail-closed) dan sesi tidak diarsipkan.\n\nTersimpan langsung; loop latar belakang dimulai saat gateway restart berikutnya. Mati menjaga pemadatan saat ini (idle, manual, dry-run) tetap seperti semula."
+        },
         "agents_defaults_compactor_model_override": {
           "label": "Model pemadatan",
           "help": "Preset model yang merangkum konteks yang dipadatkan. Sesi tetap menggunakan modelnya sendiri.\n\nBiarkan kosong untuk memadatkan dengan model aktif sesi."
@@ -1833,6 +1837,12 @@
           "succeeded": "Penyedia model telah memadatkan konteks",
           "failed": "Pemadatan konteks di server penyedia model gagal",
           "cancelled": "Pemadatan konteks di server penyedia model dibatalkan"
+        },
+        "background": {
+          "started": "Memadatkan konteks di latar belakang",
+          "succeeded": "Konteks dipadatkan di latar belakang",
+          "failed": "Gagal memadatkan konteks di latar belakang",
+          "cancelled": "Pemadatan konteks di latar belakang tidak selesai"
         }
       },
       "cancelled": "Pemadatan konteks dibatalkan",

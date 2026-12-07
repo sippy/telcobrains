@@ -19,7 +19,7 @@ from nanobot.webui.outbound_wire import (
 )
 
 
-@pytest.mark.parametrize("reason", [None, "idle", "context_pressure", "manual", "provider_native"])
+@pytest.mark.parametrize("reason", [None, "idle", "context_pressure", "manual", "provider_native", "background"])
 def test_encode_context_compaction_projects_the_lifecycle(reason: CompactionReason | None) -> None:
     payload = encode_context_compaction(
         "chat-1",

@@ -18,6 +18,16 @@ describe("shared notification contract", () => {
     expect(decodeNotification({ ...event, turn_id: 42 })).toBeNull();
   });
 
+  it("accepts the background reason (new) and still accepts legacy, rejects unknown/malformed", () => {
+    const base = { event: "context_compaction", chat_id: "chat", compaction_id: "c1", phase: "succeeded" };
+    for (const reason of ["idle", "context_pressure", "manual", "provider_native", "background"]) {
+      expect(decodeNotification({ ...base, reason })).toMatchObject({ ...base, reason });
+    }
+    for (const reason of ["unknown", null, 42, "BACKGROUND", "background ", "backGround"]) {
+      expect(decodeNotification({ ...base, reason })).toBeNull();
+    }
+  });
+
   it("does not mistake other event families for invalid notifications", () => {
     expect(decodeNotification({ event: "delta", text: "hello" })).toBeUndefined();
     expect(decodeNotification({ ...fixtures[0], phase: "unknown" })).toBeNull();

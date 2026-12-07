@@ -410,4 +410,46 @@ describe("Runtime configuration settings", () => {
       } }, 20_000,
     ));
   });
+
+  it("renders the default-Off background compaction toggle with localized label and restart guidance", async () => {
+    const payload = runtimeSettings();
+    requestMutationMock.mockImplementation(async (_method, update) => {
+      payload.runtime_config = { ...payload.runtime_config, ...update.values };
+      return { ...payload };
+    });
+    renderSettingsView({ initialSection: "runtime", initialSettings: payload });
+    const sessions = within(screen.getByRole("region", { name: "Sessions" }));
+    // The localized label is the accessible name of the on/off switch.
+    const toggle = sessions.getByRole("switch", { name: "Background compaction" });
+    // Default-Off: the persisted value is unset, so the switch starts unchecked.
+    expect(toggle).not.toBeChecked();
+    // The help (screen-reader + row description) explains the separate local
+    // (loopback) route requirement and the saved-vs-active restart semantics.
+    const help = document.getElementById("runtime-agents.defaults.compactor.background_enabled-help");
+    expect(help).toHaveTextContent(/separate local/i);
+    expect(help).toHaveTextContent(/restart/i);
+    // Toggling persists the value through the existing settings API.
+    fireEvent.click(toggle);
+    await waitFor(() => expect(requestMutationMock).toHaveBeenCalledWith(
+      "settings.runtime_config.update",
+      { values: { "agents.defaults.compactor.background_enabled": true } },
+      20_000,
+    ));
+  });
+
+  it("restores the background compaction toggle from a re-fetched (reconnect) settings payload", async () => {
+    // On a WebSocket reconnect the settings payload is re-fetched over HTTP; the
+    // persisted (default-Off-until-restarted) state must be reflected by the
+    // toggle. The live background-compaction *events* themselves are covered by
+    // compaction-reasons.test.ts (the "background" reason) and reload-cache.test.ts.
+    const payload = runtimeSettings();
+    payload.runtime_config!["agents.defaults.compactor.background_enabled"] = true;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+      jsonResponse(String(input) === "/api/settings" ? payload : {})));
+    requestMutationMock.mockResolvedValue(payload);
+    renderSettingsView({ initialSection: "runtime", initialSettings: payload });
+    const toggle = within(screen.getByRole("region", { name: "Sessions" }))
+      .getByRole("switch", { name: "Background compaction" });
+    await waitFor(() => expect(toggle).toBeChecked());
+  });
 });

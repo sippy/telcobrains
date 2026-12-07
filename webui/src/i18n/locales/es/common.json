@@ -551,6 +551,10 @@
         "agents_defaults_max_tool_result_chars": {"label": "Longitud del resultado", "help": "Límite de caracteres por resultado de herramienta enviado al modelo.\n\nLimita la salida de las herramientas incluida en el contexto del modelo."},
         "agents_defaults_provider_retry_mode": {"label": "Seguir reintentando", "help": "Reintenta errores recuperables; desactívalo para usar reintentos estándar.\n\nVuelve a intentar las solicitudes al modelo tras un error temporal. Desactiva esta opción para limitar el número de reintentos."},
         "agents_defaults_tool_hint_max_length": {"label": "Longitud del resumen", "help": "Límite de caracteres de los resúmenes de herramientas.\n\nLongitud máxima de las indicaciones breves de actividad."},
+        "agents_defaults_compactor_background_enabled": {
+          "label": "Compactación en segundo plano",
+          "help": "Compacta las sesiones inactivas en segundo plano mediante una ruta local (loopback) de compactador independiente, para que un resumen nunca bloquee la sesión.\n\nPrimero configura una ruta de compactador dedicada en el campo «Modelo de compactación»: debe ser una ruta local explícita e independiente. El modelo principal de la sesión, un punto de conexión remoto o una cadena de respaldo se rechazan (fallo seguro) y la sesión no se archiva.\n\nSe guarda al instante; la rutina en segundo plano se inicia en el siguiente reinicio de la pasarela. Desactivado conserva la compactación actual (inactividad, manual y de prueba) tal cual."
+        },
         "agents_defaults_compactor_model_override": {
           "label": "Modelo de compactación",
           "help": "Ajuste predefinido de modelo que resume el contexto compactado. La conversación mantiene su propio modelo.\n\nDéjalo sin definir para compactar con el modelo activo de la conversación."
@@ -1833,6 +1837,12 @@
           "succeeded": "Contexto comprimido en el servidor del proveedor",
           "failed": "Falló la compresión en el servidor del proveedor",
           "cancelled": "Compresión cancelada en el servidor del proveedor"
+        },
+        "background": {
+          "started": "Comprimiendo el contexto en segundo plano",
+          "succeeded": "Contexto comprimido en segundo plano",
+          "failed": "Falló la compresión del contexto en segundo plano",
+          "cancelled": "La compresión del contexto en segundo plano no se completó"
         }
       },
       "cancelled": "Compresión de contexto cancelada",

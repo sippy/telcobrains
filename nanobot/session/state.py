@@ -38,6 +38,21 @@ class SessionOperationQueueFullError(RuntimeError):
     """The bounded session owner cannot admit another operation."""
 
 
+class StaleCompactionError(RuntimeError):
+    """A background compaction result no longer matches the committed session.
+
+    ``reason`` names the guard that rejected the result: ``stale:reset``
+    (session generation changed), ``stale:competed`` (a competing compaction
+    advanced the archive or inserted a checkpoint), ``stale:replaced`` (the
+    summarized prefix was modified), ``stale:provider_state`` (a new provider
+    conversation state was established after the snapshot).
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"background compaction result is stale: {reason}")
+        self.reason = reason
+
+
 class SessionState:
     """Own session mutations and their storage boundary.
 
@@ -851,6 +866,52 @@ class SessionState:
                 summary, insert_at=archive_end, last_active=source.updated_at,
             )
             session.provider_state = None
+        await self._execute(source.key, lambda: self._change(source.key, change))
+
+    async def commit_background_summary(
+        self,
+        source: Session,
+        summary: str,
+        *,
+        archive_end: int,
+        last_archived: int,
+        provider_state: ProviderConversationState | None,
+    ) -> None:
+        """Commit an asynchronous background summary under stale-result guards.
+
+        Validates the result's identity at the write boundary, atomically with
+        the commit: the generation must not have changed (reset), the archive
+        pointer must not have advanced and no summary checkpoint may have
+        appeared after the snapshot's archive start (competing compaction),
+        the prefix ``[0:archive_end]`` must be unchanged (replacement), and
+        the provider conversation state must not have been replaced. Ordinary
+        appends after ``archive_end`` are preserved. Rejections raise
+        :class:`StaleCompactionError` with the guard's reason; a plain
+        transaction conflict still raises :class:`SessionConflictError`.
+        """
+        from nanobot.session.summary import is_summary_checkpoint
+
+        prefix = deepcopy(source.messages[:archive_end])
+
+        def change(session: Session) -> None:
+            if session.generation != source.generation:
+                raise StaleCompactionError("stale:reset")
+            if session.last_archived != last_archived:
+                raise StaleCompactionError("stale:competed")
+            if any(
+                is_summary_checkpoint(message)
+                for message in session.messages[last_archived + 1 : archive_end + 1]
+            ):
+                raise StaleCompactionError("stale:competed")
+            if session.messages[:archive_end] != prefix:
+                raise StaleCompactionError("stale:replaced")
+            if session.provider_state != provider_state:
+                raise StaleCompactionError("stale:provider_state")
+            session.commit_summary_checkpoint(
+                summary, insert_at=archive_end, last_active=source.updated_at,
+            )
+            session.provider_state = None
+
         await self._execute(source.key, lambda: self._change(source.key, change))
 
     async def read_metadata(self, key: str) -> dict[str, Any] | None:

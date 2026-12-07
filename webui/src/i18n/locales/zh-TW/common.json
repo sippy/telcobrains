@@ -551,6 +551,10 @@
         "agents_defaults_max_tool_result_chars": {"label": "結果長度", "help": "每條工具結果傳給模型的字元上限\n\n限制每條工具結果傳入模型的長度，按字元計數。"},
         "agents_defaults_provider_retry_mode": {"label": "持續重試", "help": "可恢復錯誤持續重試；關閉用標準策略\n\n遇到可恢復的請求錯誤時持續重試。關閉後使用標準重試策略。"},
         "agents_defaults_tool_hint_max_length": {"label": "提示長度", "help": "工具執行提示的字元數上限\n\n工具執行時顯示的簡短提示最多包含多少個字元。"},
+        "agents_defaults_compactor_background_enabled": {
+          "label": "背景壓縮",
+          "help": "在背景中透過獨立的本地（回圈）壓縮路由壓縮閒置會話，使摘要產生不會佔用會話。\n\n先在「壓縮模型」中設定一個專用壓縮路由：它必須是明確的獨立本地路由。會話自身的預設（primary）模型、遠端端點或回退鏈會被拒絕（失敗即停用），該會話保持不歸檔。\n\n立即儲存；背景壓縮迴路將在下一次閘道重啟時啟動。關閉時，目前的閒置、手動與試執行壓縮行為完全保持不變。"
+        },
         "agents_defaults_compactor_model_override": {
           "label": "壓縮模型",
           "help": "用於摘要壓縮上下文的模型預設。對話仍使用自己的模型。\n\n留空時使用對話目前模型壓縮。"
@@ -1833,6 +1837,12 @@
           "succeeded": "模型服務已壓縮上下文",
           "failed": "模型服務未能完成上下文壓縮",
           "cancelled": "模型服務的上下文壓縮已取消"
+        },
+        "background": {
+          "started": "正在背景壓縮上下文",
+          "succeeded": "已背景壓縮上下文",
+          "failed": "背景壓縮上下文失敗",
+          "cancelled": "背景壓縮上下文未完成"
         }
       },
       "cancelled": "上下文壓縮已取消",

@@ -551,6 +551,10 @@
         "agents_defaults_max_tool_result_chars": {"label": "Tamanho do resultado", "help": "Limite de caracteres por resultado de ferramenta enviado ao modelo.\n\nLimita a saída das ferramentas incluída no contexto do modelo."},
         "agents_defaults_provider_retry_mode": {"label": "Continuar tentando", "help": "Tente novamente após erros recuperáveis; desative para tentativas padrão.\n\nTenta novamente quando uma solicitação ao modelo falha por um erro temporário. Desative para limitar o número de tentativas."},
         "agents_defaults_tool_hint_max_length": {"label": "Tamanho do resumo", "help": "Limite de caracteres dos resumos de atividade das ferramentas.\n\nTamanho máximo das indicações breves de atividade."},
+        "agents_defaults_compactor_background_enabled": {
+          "label": "Compactação em segundo plano",
+          "help": "Compacta sessões ociosas em segundo plano por meio de uma rota local (loopback) de compactador independente, para que um resumo nunca ocupe a sessão.\n\nPrimeiro defina uma rota de compactador dedicada no campo Modelo de compactação: deve ser uma rota local explícita e independente. O modelo principal da sessão, um endpoint remoto ou uma cadeia de fallback são rejeitados (fail-closed) e a sessão não é arquivada.\n\nSalvo imediatamente; a rotina em segundo plano inicia na próxima reinicialização do gateway. Desativado mantém a compactação atual (ociosa, manual e dry-run) exatamente como está."
+        },
         "agents_defaults_compactor_model_override": {
           "label": "Modelo de compactação",
           "help": "Predefinição de modelo que resume o contexto compactado. A conversa mantém seu próprio modelo.\n\nDeixe sem definir para compactar com o modelo ativo da conversa."
@@ -1835,6 +1839,12 @@
           "succeeded": "Contexto compactado no servidor do provedor",
           "failed": "Falha na compactação no servidor do provedor",
           "cancelled": "Compactação cancelada no servidor do provedor"
+        },
+        "background": {
+          "started": "Compactando o contexto em segundo plano",
+          "succeeded": "Contexto compactado em segundo plano",
+          "failed": "Falha na compactação do contexto em segundo plano",
+          "cancelled": "A compactação do contexto em segundo plano não foi concluída"
         }
       },
       "cancelled": "Compactação do contexto cancelada",

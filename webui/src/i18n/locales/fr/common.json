@@ -551,6 +551,10 @@
         "agents_defaults_max_tool_result_chars": {"label": "Longueur du résultat", "help": "Limite de caractères par résultat d’outil envoyé au modèle.\n\nLimite la sortie des outils incluse dans le contexte du modèle."},
         "agents_defaults_provider_retry_mode": {"label": "Réessayer en continu", "help": "Réessayez les erreurs récupérables ; désactivez pour les tentatives standard.\n\nRelance les requêtes après une erreur temporaire du modèle. Désactivez cette option pour limiter le nombre de tentatives."},
         "agents_defaults_tool_hint_max_length": {"label": "Longueur du résumé", "help": "Limite de caractères des résumés d’activité des outils.\n\nLongueur maximale des brèves indications d’activité."},
+        "agents_defaults_compactor_background_enabled": {
+          "label": "Compaction en arrière-plan",
+          "help": "Compresse les sessions inactives en arrière-plan via une route de compacteur locale (boucle) distincte, afin qu'un résumé n'occupe jamais la session.\n\nDéfinissez d'abord une route de compacteur dédiée dans le champ « Modèle de compression » : elle doit être une route locale explicite et distincte. Le modèle principal de la session, un point de terminaison distant ou une chaîne de repli sont rejetés (mode sûr) et la session n'est pas archivée.\n\nEnregistré immédiatement ; la boucle en arrière-plan démarre au prochain redémarrage de la passerelle. Désactivé conserve la compaction actuelle (inactivité, manuelle et simulation) à l'identique."
+        },
         "agents_defaults_compactor_model_override": {
           "label": "Modèle de compression",
           "help": "Préréglage de modèle qui résume le contexte compressé. La conversation garde son propre modèle.\n\nLaisser vide pour compresser avec le modèle actif de la conversation."
@@ -1833,6 +1837,12 @@
           "succeeded": "Contexte compressé sur le serveur du fournisseur",
           "failed": "Échec de la compression sur le serveur du fournisseur",
           "cancelled": "Compression annulée sur le serveur du fournisseur"
+        },
+        "background": {
+          "started": "Compression du contexte en arrière-plan",
+          "succeeded": "Contexte compressé en arrière-plan",
+          "failed": "Échec de la compression du contexte en arrière-plan",
+          "cancelled": "La compression du contexte en arrière-plan n'a pas été terminée"
         }
       },
       "cancelled": "Compression du contexte annulée",

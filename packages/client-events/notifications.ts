@@ -18,7 +18,7 @@ export interface RecoveryState {
   failure_detail?: string
 }
 
-export type CompactionReason = "idle" | "context_pressure" | "manual" | "provider_native"
+export type CompactionReason = "idle" | "context_pressure" | "manual" | "provider_native" | "background"
 
 export interface ContextCompaction {
   reason?: CompactionReason
@@ -55,7 +55,7 @@ function optional(value: unknown, type: "boolean" | "number" | "string"): boolea
 }
 
 export function isCompactionReason(value: unknown): value is CompactionReason {
-  return value === "idle" || value === "context_pressure" || value === "manual" || value === "provider_native"
+  return value === "idle" || value === "context_pressure" || value === "manual" || value === "provider_native" || value === "background"
 }
 
 export function isCompactionPhase(value: unknown): value is ContextCompaction["phase"] {

@@ -12,8 +12,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum, auto
 from functools import partial
+from ipaddress import ip_address
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, TypeVar, cast
+from urllib.parse import urlparse
 
 from loguru import logger
 
@@ -67,7 +69,9 @@ from nanobot.execution.files import exclude_file_paths
 from nanobot.llm_usage.context import source_from_request
 from nanobot.providers.base import LLMProvider, LLMUsage, ProviderConversationState
 from nanobot.providers.factory import ProviderSnapshot
+from nanobot.providers.fallback_provider import FallbackProvider
 from nanobot.providers.model_options import ModelOptions
+from nanobot.providers.openai_compat_provider import OpenAICompatProvider
 from nanobot.runtime_admission import RuntimeMaintenanceError
 from nanobot.runtime_context import (
     RUNTIME_CONTEXT_HISTORY_META,
@@ -301,6 +305,217 @@ class AgentLoop:
         resumable = compactor.provider is runtime.provider and compactor.model == runtime.model
         return compactor, resumable, False
 
+    def background_route_authorized(
+        self, compactor: LLMRuntime, *, primary: LLMRuntime,
+    ) -> bool:
+        """Strict positive authorization for the background compaction route.
+
+        The resolved compactor runtime must prove it is one explicit,
+        separate, same-host local route, judged from the trusted resolved
+        configuration of the *known* OpenAI-compatible transport — never from
+        a raw preset name, a spec's ``is_local`` flag (a performance
+        heuristic, not a safety proof), or a generic private attribute a fake
+        could set. Authorization requires, all failing closed:
+
+        * the compactor is the known OpenAI-compatible transport
+          (:class:`OpenAICompatProvider`); every other provider — including a
+          fake or generic ``LLMProvider`` that happens to expose a loopback
+          base, and a fallback chain (which could also fail over to a remote
+          route) — is an unknown transport and is rejected;
+        * its resolved transport endpoint (``_effective_base``, the exact
+          ``base_url`` the client targets) is a valid loopback URL — literal
+          ``localhost`` or an IP in the loopback range (127.0.0.0/8, ``::1``)
+          over http/https, with a valid port and no embedded credentials;
+          private-LAN, Docker-bridge, remote, malformed and unknown
+          transports are all rejected, and hostnames are never resolved (no
+          DNS);
+        * the route builds a direct client: no proxy configured and a local
+          (loopback) route, which select the known transport's direct ``httpx``
+          client (``AsyncHTTPTransport(proxy=None)``, no redirects); and
+        * it is not the same effective endpoint+model as the session's primary
+          route, even across provider aliases or separate instances pointing
+          at the same server (``localhost`` and the loopback address are
+          conservatively the same server).
+
+        Anything unknown, remote, LAN, proxied, malformed or same-as-primary is
+        rejected.
+        """
+        provider = compactor.provider
+        if not isinstance(provider, OpenAICompatProvider):
+            # Only the known OpenAI-compatible transport has a verified direct
+            # (no-proxy, no-redirect) loopback client. Fakes and generic
+            # LLMProviders with a loopback base are unknown transports: fail
+            # closed. (A FallbackProvider is not this type, so it is rejected
+            # here as well.)
+            return False
+        endpoint = provider._effective_base
+        if not self._strict_loopback_endpoint(endpoint):
+            return False
+        if not self._background_route_direct(provider):
+            return False
+        if compactor.model == primary.model:
+            if provider is primary.provider:
+                return False
+            if self._same_effective_endpoint(
+                endpoint, self._endpoint_of(primary.provider),
+            ):
+                return False
+        return True
+
+    @staticmethod
+    def _endpoint_of(provider: Any) -> str | None:
+        """The resolved endpoint of a known transport, or None otherwise.
+
+        Only the known OpenAI-compatible transport's ``_effective_base`` (the
+        exact ``base_url`` its client targets) is a trusted endpoint; any other
+        provider's base is not usable for the same-server comparison.
+        """
+        if isinstance(provider, OpenAICompatProvider):
+            base = provider._effective_base
+            return base if isinstance(base, str) and base else None
+        return None
+
+    @staticmethod
+    def _strict_loopback_endpoint(base_url: str | None) -> bool:
+        """Strict positive proof that a resolved endpoint is same-host loopback.
+
+        Deliberately stricter than the foreground locality heuristic
+        (``openai_compat_provider._is_local_endpoint``): only a literal
+        loopback host (``localhost``, 127.0.0.0/8, ``::1``) over http/https
+        qualifies, with a syntactically valid port and no embedded
+        credentials. A spec's ``is_local`` flag is never consulted, hostnames
+        are never resolved (no DNS), and private-LAN, Docker-bridge, remote,
+        malformed-port, credentialed and malformed endpoints all fail closed.
+        """
+        if not base_url:
+            return False
+        raw = base_url.strip()
+        if "://" not in raw:
+            raw = f"//{raw}"
+        try:
+            parsed = urlparse(raw)
+            # Accessing .hostname / .port can raise for malformed URLs (bad
+            # IPv6 literal, out-of-range or non-numeric port): fail closed.
+            host = parsed.hostname
+            parsed.port
+        except ValueError:
+            return False
+        if parsed.scheme not in ("http", "https"):
+            return False
+        # Reject embedded credentials: a loopback URL carrying user:pass is
+        # not a trusted same-host endpoint.
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        if not host:
+            return False
+        host = host.strip().lower().rstrip(".")
+        if host == "localhost":
+            return True
+        try:
+            addr = ip_address(host)
+        except ValueError:
+            return False
+        return addr.is_loopback
+
+    @staticmethod
+    def _background_route_direct(provider: OpenAICompatProvider) -> bool:
+        """The known transport must build a direct, no-proxy, no-redirect client.
+
+        ``OpenAICompatProvider._build_client`` selects the direct
+        ``httpx.AsyncClient(transport=AsyncHTTPTransport(proxy=None), ...)``
+        (with ``follow_redirects`` at its httpx default, False) exactly when no
+        proxy is configured and the route is local; a configured proxy selects
+        a proxying, redirect-following client, and a non-local route selects
+        the SDK default client (proxy env vars + redirects). So the client is
+        provably direct only for a local, proxy-free route.
+        """
+        return provider._proxy is None and provider._is_local is True
+
+    @staticmethod
+    def _loopback_host_key(host: str | None) -> str | None:
+        """Conservatively collapse ``localhost`` and the loopback addresses.
+
+        ``localhost`` and 127.0.0.0/8 / ``::1`` all address the local host, so
+        they are treated as the same server for the same-as-primary comparison
+        (an IPv4/IPv6/localhost alias of the same server is detected).
+        """
+        if not host:
+            return None
+        host = host.strip().lower().rstrip(".")
+        if host == "localhost":
+            return "127.0.0.1"
+        try:
+            addr = ip_address(host)
+        except ValueError:
+            return host
+        return "127.0.0.1" if addr.is_loopback else host
+
+    @staticmethod
+    def _same_effective_endpoint(a: str | None, b: str | None) -> bool:
+        """Whether two resolved endpoints address the same server.
+
+        Compares scheme + server + effective port (defaulting to 443/80 by
+        scheme) so provider aliases or separate instances that point at the
+        same server are detected. ``localhost`` and the loopback address are
+        conservatively the same server. Missing, malformed or credentialed
+        endpoints never match.
+        """
+        if not a or not b:
+            return False
+
+        def norm(raw: str) -> tuple[str, str, int] | None:
+            try:
+                parsed = urlparse(raw if "://" in raw else f"//{raw}")
+                host = parsed.hostname
+                port = parsed.port
+            except ValueError:
+                return None
+            if parsed.scheme not in ("http", "https"):
+                return None
+            if parsed.username is not None or parsed.password is not None:
+                return None
+            key = AgentLoop._loopback_host_key(host)
+            if key is None:
+                return None
+            default_port = 443 if parsed.scheme == "https" else 80
+            return (parsed.scheme, key, port or default_port)
+
+        return norm(a) is not None and norm(a) == norm(b)
+
+    async def _resolve_compaction_runtime(
+        self, session: Session, *, replay_runtime: LLMRuntime | None = None,
+    ) -> tuple[LLMRuntime, list[dict[str, Any]], bool, ContextGovernanceConfig, bool]:
+        """Resolve compactor routing plus the foreground replay budget.
+
+        Returns the compaction runtime, the tool set offered to the
+        summarizer, whether the request carries the explicit no-tools
+        contract, the foreground replay budget, and whether the compactor
+        can resume the session's provider state (i.e. is the same route as
+        the primary).
+        """
+        foreground = (
+            replay_runtime
+            if replay_runtime is not None
+            else await self.runtime_for_session(session)
+        )
+        runtime, resumable, offers_tools = self.select_compaction_runtime(foreground)
+        tools = self.tools.get_definitions() if offers_tools else []
+        no_tool_contract = not offers_tools
+        replay_config = ContextGovernanceConfig(
+            provider=foreground.provider,
+            model=foreground.model,
+            tools=self.tools,
+            # This is a budget probe, not a live turn: never spill tool results.
+            workspace=None,
+            session_key=session.key,
+            max_tool_result_chars=self.max_tool_result_chars,
+            context_window_tokens=foreground.context_window_tokens,
+            max_tokens=foreground.generation.max_tokens,
+            next_turn_input_reserve_tokens=self.compactor_next_turn_input_reserve_tokens,
+            min_verbatim_tail_tokens=self.compactor_min_verbatim_tail_tokens,
+        )
+        return runtime, tools, no_tool_contract, replay_config, resumable
+
     async def compaction_runtime_for_session(
         self, session: Session, *, replay_runtime: LLMRuntime | None = None,
     ) -> tuple[LLMRuntime, list[dict[str, Any]], bool, ContextGovernanceConfig]:
@@ -322,27 +537,43 @@ class AgentLoop:
         recent verbatim history the compaction must keep (below which session
         compaction skips instead of shrinking).
         """
+        runtime, tools, no_tool_contract, replay_config, _resumable = await self._resolve_compaction_runtime(
+            session, replay_runtime=replay_runtime,
+        )
+        return runtime, tools, no_tool_contract, replay_config
+
+    class BackgroundRouteUnauthorizedError(ValueError):
+        """The resolved compactor route is not an explicit separate local route.
+
+        Raised only by the background-route resolver; the idle scan treats it
+        like any other resolution failure (skip the session, fail closed).
+        """
+
+    async def background_compaction_runtime_for_session(
+        self, session: Session, *, replay_runtime: LLMRuntime | None = None,
+    ) -> tuple[LLMRuntime, list[dict[str, Any]], bool, ContextGovernanceConfig]:
+        """Resolve the background compactor route, failing closed.
+
+        The background route is admitted only when the trusted resolved
+        compactor is one explicit, separate, local provider route (see
+        :meth:`background_route_authorized`). Remote, same-as-primary, unknown,
+        fallback or malformed routes raise :class:`BackgroundRouteUnauthorizedError`
+        so the idle scan skips the session instead of compacting it.
+        """
         foreground = (
             replay_runtime
             if replay_runtime is not None
             else await self.runtime_for_session(session)
         )
-        runtime, _resumable, offers_tools = self.select_compaction_runtime(foreground)
-        tools = self.tools.get_definitions() if offers_tools else []
-        replay_config = ContextGovernanceConfig(
-            provider=foreground.provider,
-            model=foreground.model,
-            tools=self.tools,
-            # This is a budget probe, not a live turn: never spill tool results.
-            workspace=None,
-            session_key=session.key,
-            max_tool_result_chars=self.max_tool_result_chars,
-            context_window_tokens=foreground.context_window_tokens,
-            max_tokens=foreground.generation.max_tokens,
-            next_turn_input_reserve_tokens=self.compactor_next_turn_input_reserve_tokens,
-            min_verbatim_tail_tokens=self.compactor_min_verbatim_tail_tokens,
+        runtime, tools, no_tool_contract, replay_config, _resumable = await self._resolve_compaction_runtime(
+            session, replay_runtime=foreground,
         )
-        return runtime, tools, not offers_tools, replay_config
+        if not self.background_route_authorized(runtime, primary=foreground):
+            raise self.BackgroundRouteUnauthorizedError(
+                "background compaction route is not one explicit, separate, "
+                "local provider route"
+            )
+        return runtime, tools, no_tool_contract, replay_config
 
     _RUNTIME_CHECKPOINT_KEY = "runtime_checkpoint"
     _PENDING_USER_TURN_KEY = "pending_user_turn"
@@ -381,6 +612,8 @@ class AgentLoop:
         compactor_model_preset: str | None = None,
         compactor_next_turn_input_reserve_tokens: int = 0,
         compactor_min_verbatim_tail_tokens: int = 0,
+        compactor_background_enabled: bool = False,
+        compactor_background_max_concurrency: int = 2,
         preset_snapshot_loader: preset_helpers.PresetSnapshotLoader | None = None,
         turn_delivery_factory: TurnDeliveryFactory | None = None,
         runtime_model_publisher: Callable[[str, str | None], None] | None = None,
@@ -526,6 +759,8 @@ class AgentLoop:
             session_ttl_minutes=session_ttl_minutes,
             bind_events=self._idle_events,
             session_lock=self._get_session_lock,
+            background_enabled=compactor_background_enabled,
+            background_max_concurrency=compactor_background_max_concurrency,
         )
         self._idle_compact_check_interval_s = idle_compact_check_interval_seconds
         self._next_idle_compact_check_at = time.monotonic()
@@ -600,6 +835,8 @@ class AgentLoop:
             compactor_model_preset=defaults.compactor.model_override,
             compactor_next_turn_input_reserve_tokens=defaults.compactor.next_turn_input_reserve_tokens,
             compactor_min_verbatim_tail_tokens=defaults.compactor.min_verbatim_tail_tokens,
+            compactor_background_enabled=defaults.compactor.background_enabled,
+            compactor_background_max_concurrency=defaults.compactor.background_max_concurrency,
             restart_mode=config.gateway.restart_mode,
             provider_snapshot_loader=provider_snapshot_loader,
             preset_snapshot_loader=preset_snapshot_loader,
@@ -1474,9 +1711,17 @@ class AgentLoop:
         self._idle_compact_check_running = True
         try:
             with self.bus.admission.activity():
+                # The background route is admitted only through the
+                # fail-closed authorization resolver; Off keeps the plain
+                # compaction resolver so foreground behavior is untouched.
+                resolver = (
+                    self.background_compaction_runtime_for_session
+                    if self.auto_compact.background_enabled
+                    else self.compaction_runtime_for_session
+                )
                 await self.auto_compact.check_expired(
                     self.schedule_background,
-                    self.compaction_runtime_for_session,
+                    resolver,
                     active_session_keys=self._pending_queues.keys(),
                 )
         except SessionOperationQueueFullError:
