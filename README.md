@@ -1,6 +1,25 @@
-# TelcoBrains
+<p align="center">
+  <img src="images/telcobrains_icon.png" alt="TelcoBrains" width="140">
+</p>
 
-TelcoBrains is a fork of [HKUDS/nanobot](https://github.com/HKUDS/nanobot) for teams building AI-assisted telecom operations. It builds on nanobot’s gateway, tools, sessions, and chat clients. The changes here let operators grant a tool temporary access to a credential, delegate work to a different model, and keep long-running conversations usable without discarding the most recent exchanges.
+<h1 align="center">TelcoBrains</h1>
+
+<p align="center"><b>AI agents that can run your telecom operations — without ever seeing your passwords.</b></p>
+
+<p align="center">
+  <a href="https://github.com/sippy/telcobrains/tree/production"><img alt="branch" src="https://img.shields.io/badge/branch-production-blue"></a>
+  <a href="https://github.com/HKUDS/nanobot/releases/tag/v0.4.2"><img alt="base" src="https://img.shields.io/badge/based%20on-nanobot%20v0.4.2-green"></a>
+  <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-MIT-lightgrey"></a>
+  <img alt="python" src="https://img.shields.io/badge/python-3.11%2B-yellow">
+</p>
+
+TelcoBrains is a fork of [HKUDS/nanobot](https://github.com/HKUDS/nanobot) for teams building AI-assisted telecom operations. It keeps nanobot’s gateway, tools, sessions, and chat clients and adds what long, real-world operator work needs:
+
+- 🔐 **Secrets stay secret.** Approve a tool for a short-lived credential lease; the key never enters the model prompt.
+- 🧠 **Right model for each job.** Hand work to a child agent on a different model, then pick it back up from saved history.
+- ♾️ **Conversations that don’t run out.** Smarter compaction keeps recent exchanges intact, even in marathon sessions.
+- 🤖 **Claude Code, plugged in.** Use your existing Claude CLI login as a provider.
+- 🚀 **Repeatable work.** Import OpenClaw chats and run structured, evidence-backed tasks with the SUPERTURN skill.
 
 ## Roadmap
 
