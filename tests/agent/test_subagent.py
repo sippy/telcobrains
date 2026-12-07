@@ -310,7 +310,8 @@ async def test_subagent_pressure_uses_transient_summary(tmp_path):
         LLMResponse(content="done", tool_calls=[]),
     ])
     consolidator = MagicMock()
-    consolidator.summarize_transcript = AsyncMock(return_value="Subagent checkpoint.")
+    consolidator.compactor_input_budget.return_value = None
+    consolidator.summarize_selected_prefix = AsyncMock(return_value="Subagent checkpoint.")
     consolidator.summarize_provider_compaction = AsyncMock(return_value=None)
     manager = SubagentManager(
         workspace=tmp_path,
@@ -337,8 +338,8 @@ async def test_subagent_pressure_uses_transient_summary(tmp_path):
         assert captured.system_sources == (PromptSource(tmp_path / "SOUL.md", "parent prompt"),)
 
     assert result == "done"
-    consolidator.summarize_transcript.assert_awaited_once()
-    assert consolidator.summarize_transcript.await_args.kwargs["persist"] is False
+    consolidator.summarize_selected_prefix.assert_awaited_once()
+    assert consolidator.summarize_selected_prefix.await_args.kwargs["persist"] is False
     model_request = provider.chat_stream_with_retry.await_args_list[2].kwargs["messages"]
     assert "Subagent checkpoint." in model_request[0]["content"]
     assert sum(message.get("role") == "tool" for message in model_request) == 1

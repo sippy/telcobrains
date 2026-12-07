@@ -220,6 +220,8 @@ class SubagentManager:
         max_concurrent_subagents: int | None = None,
         *,
         consolidator: Consolidator,
+        compaction_runtime_selector: Callable[[LLMRuntime], tuple[LLMRuntime, bool, bool]] | None = None,
+        next_turn_input_reserve_tokens: int = 0,
         network_config: NetworkConfig | None = None,
         session_manager: SessionManager | None = None,
     ):
@@ -268,6 +270,8 @@ class SubagentManager:
             else defaults.max_concurrent_subagents
         )
         self.consolidator = consolidator
+        self._compaction_runtime_selector = compaction_runtime_selector
+        self._next_turn_input_reserve_tokens = next_turn_input_reserve_tokens
         self._run_slots = asyncio.Semaphore(self.max_concurrent_subagents)
         self.runner = AgentRunner()
         self._exec_session_manager = ExecSessionManager()
@@ -791,6 +795,19 @@ class SubagentManager:
             raise asyncio.CancelledError
         return outcome.result
 
+    def _select_compaction_runtime(self, runtime: LLMRuntime) -> tuple[LLMRuntime, bool, bool]:
+        """Choose the runtime that consolidates this task's context.
+
+        Task turns always run on *runtime* (the subagent's own model); only
+        the consolidation calls may be routed to a configured compactor.
+        Returns the compaction runtime, whether it can resume *runtime*'s
+        provider state, and whether the consolidation request may offer the
+        task's tool definitions (see AgentLoop.select_compaction_runtime).
+        """
+        if self._compaction_runtime_selector is None:
+            return runtime, True, True
+        return self._compaction_runtime_selector(runtime)
+
     async def _run_admitted_subagent(self, record: _SubagentTask) -> _SubagentOutcome:
         status, origin, runtime = record.status, record.origin, record.runtime
         task_id, label = status.task_id, status.label
@@ -814,9 +831,10 @@ class SubagentManager:
         # Construct from the agent workspace; the bound scope below supplies the project cwd.
         tools = self._build_tools(tools_config=cfg, exec_manager=record.exec_manager)
         system_prompt = self._build_subagent_prompt(workspace=root)
+        history = record.session.get_history()
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
-            *record.session.get_history(),
+            *history,
         ]
         activity = SessionActivity()
 
@@ -861,19 +879,30 @@ class SubagentManager:
         token = bind_workspace_scope(workspace_scope) if workspace_scope is not None else None
         try:
             tool_definitions = tools.get_definitions()
+            compaction_runtime, state_resumable, offers_compaction_tools = (
+                self._select_compaction_runtime(runtime)
+            )
+            consolidation_tools = tool_definitions if offers_compaction_tools else []
+            no_compaction_tool_calls = not offers_compaction_tools
+            compactor_input_budget = self.consolidator.compactor_input_budget(
+                compaction_runtime, consolidation_tools, len(history),
+            )
             consolidate_history = partial(
-                self.consolidator.summarize_transcript,
-                runtime=runtime,
+                self.consolidator.summarize_selected_prefix,
+                runtime=compaction_runtime,
                 session_key=record.session.key,
-                tools=tool_definitions,
+                tools=consolidation_tools,
+                no_tool_contract=no_compaction_tool_calls,
                 persist=False,
             )
             consolidate_provider_compaction = partial(
                 self.consolidator.summarize_provider_compaction,
-                runtime=runtime,
+                runtime=compaction_runtime,
                 session_key=record.session.key,
-                tools=tool_definitions,
+                tools=consolidation_tools,
+                no_tool_contract=no_compaction_tool_calls,
                 persist=False,
+                allow_provider_state=state_resumable,
             )
             result = await self.runner.run(AgentRunSpec(
                 initial_messages=messages,
@@ -895,6 +924,8 @@ class SubagentManager:
                 ),
                 consolidate_history=consolidate_history,
                 consolidate_provider_compaction=consolidate_provider_compaction,
+                compactor_input_budget=compactor_input_budget,
+                next_turn_input_reserve_tokens=self._next_turn_input_reserve_tokens,
                 events=events,
             ))
         finally:
@@ -910,7 +941,11 @@ class SubagentManager:
             boundary = checkpoint.transcript_boundary
             if 0 <= boundary <= len(result.messages):
                 insert_at = sum(message.get("role") != "system" for message in result.messages[:boundary])
-                record.session.commit_summary_checkpoint(checkpoint.summary, insert_at=insert_at)
+                record.session.commit_summary_checkpoint(
+                    checkpoint.summary,
+                    insert_at=insert_at,
+                    last_active=checkpoint.last_active,
+                )
         if result.stop_reason in {"error", "empty_final_response"}:
             final_result = result.error or "Error: subagent execution failed."
             return _SubagentOutcome("error", final_result, result.stop_reason, result.error)

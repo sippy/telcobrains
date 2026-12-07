@@ -9,6 +9,7 @@ session history list in place.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Awaitable, Callable
 from contextvars import copy_context
 from copy import deepcopy
@@ -20,9 +21,13 @@ from uuid import uuid4
 
 from loguru import logger
 
-from nanobot.agent.context import TranscriptInput
 from nanobot.context_sources import drain_system_sources
-from nanobot.events import NO_EVENTS, ContextCompactionEvent, EventSink
+from nanobot.events import (
+    NO_EVENTS,
+    CompactionLifecycle,
+    ContextCompactionEvent,
+    EventSink,
+)
 from nanobot.providers.base import (
     CONTEXT_SAFETY_BUFFER,
     LLMResponse,
@@ -42,24 +47,28 @@ from nanobot.runtime_context import (
 from nanobot.session.history_visibility import is_hidden_history_message
 from nanobot.session.summary import (
     SUMMARY_CONTINUATION_TEXT,
+    CompactorInputBudget,
     SessionSummaryCheckpoint,
 )
 from nanobot.utils.cancellation import shield_and_drain
 from nanobot.utils.helpers import (
+    estimate_message_tokens,
     estimate_prompt_tokens_chain,
+    find_legal_message_start,
     maybe_persist_tool_result,
     truncate_text,
 )
 from nanobot.utils.runtime import ensure_nonempty_tool_result
 
 if TYPE_CHECKING:
+    from nanobot.agent.context import TranscriptInput
     from nanobot.agent.tools.registry import ToolRegistry
     from nanobot.providers.base import LLMProvider
 
-TranscriptBuilder = Callable[[TranscriptInput], list[dict[str, Any]]]
-SummaryTranscriptBuilder = Callable[[str], list[dict[str, Any]]]
+TranscriptBuilder = Callable[["TranscriptInput"], list[dict[str, Any]]]
+SummaryTranscriptBuilder = Callable[[str, datetime], list[dict[str, Any]]]
 HistoryConsolidator = Callable[
-    [list[dict[str, Any]], str | None],
+    [list[dict[str, Any]], str | None, CompactorInputBudget | None],
     Awaitable[str | None],
 ]
 ProviderCompactionConsolidator = Callable[
@@ -73,8 +82,52 @@ BACKFILL_CONTENT = "[Tool result unavailable — call was interrupted or lost]"
 PLACEHOLDER_TEXTS = frozenset({
     "[Previous assistant message omitted.]",
 })
+# Each projected replay estimate scans the retained tail. Keep the retry
+# bound independent of transcript size so total sizing work stays linear.
+_SESSION_REPLAY_PROBE_LIMIT = 3
+# A positive next-turn reserve searches for its target with a logarithmic
+# number of probes. This cap covers 4096 qualifying cuts exactly. Past that,
+# the search keeps its newest validated boundary.
+_RESERVE_SEARCH_PROBE_LIMIT = 12
 _PreparationArgs = ParamSpec("_PreparationArgs")
 _PreparationResult = TypeVar("_PreparationResult")
+
+
+@dataclass(frozen=True)
+class PrefixCutResult:
+    """Outcome of :meth:`ContextGovernor.select_prefix_cut`.
+
+    ``reason`` is a stable code explaining why no cut was selected; it is
+    ``None`` when a cut was chosen:
+
+    - ``no_history``: too little raw transcript before the unsent delta to
+      summarize.
+    - ``no_capacity``: the foreground or compactor budget cannot be derived
+      or is non-positive, so no tail or prefix can fit.
+    - ``below_floor``: the whole replayable history is at or below the
+      configured session verbatim-tail floor; there is nothing to archive.
+      ``history_tokens`` carries the additive estimate.
+    - ``no_legal_cut``: no tool-pair-safe boundary satisfies the floor and
+      tail headroom.
+    - ``compactor_over_budget``: every qualifying cut would compact a prefix
+      too large for the compactor's input budget.
+    - ``replay_over_budget``: every probed projected replay request exceeds
+      the foreground input budget. The probe counters below carry the
+      estimate/budget diagnostics for the skip log.
+    """
+
+    cut: int | None
+    reason: str | None = None
+    history_tokens: int | None = None
+    #: Set only for ``replay_over_budget``: how many projected requests were
+    #: probed, and the last probe's requirement versus the input budget.
+    rejected_probes: int | None = None
+    last_required_tokens: int | None = None
+    input_budget_tokens: int | None = None
+    #: Set only when a positive next-turn reserve chose the cut: the
+    #: requested and the probed free foreground input after replay.
+    target_headroom_tokens: int | None = None
+    achieved_headroom_tokens: int | None = None
 
 
 class ContextWindowExceededError(RuntimeError):
@@ -95,6 +148,31 @@ class ContextWindowExceededError(RuntimeError):
         super().__init__(
             "Model input exceeds the local context budget "
             f"for {session_key or 'default'}: {estimated_tokens}/{input_budget} via {source}"
+        )
+
+
+class CompactionSummaryError(RuntimeError):
+    """The history consolidator produced no checkpoint.
+
+    Raised by in-turn compaction when prefix selection found a viable cut (or
+    the no-cut emergency attempt ran) but the consolidator returned nothing —
+    a summary/store/provider failure. It is distinct from a genuine context
+    budget failure (:class:`ContextWindowExceededError`) and from a planner
+    rejection (no viable cut, which keeps the emergency full-prefix attempt);
+    callers must not silently fall back to another compaction method on it.
+    """
+
+    def __init__(
+        self,
+        *,
+        session_key: str | None,
+        planner_reason: str | None,
+    ) -> None:
+        self.session_key = session_key
+        self.planner_reason = planner_reason
+        detail = f" (prefix selection: {planner_reason})" if planner_reason else ""
+        super().__init__(
+            f"History consolidation produced no checkpoint for {session_key or 'default'}{detail}"
         )
 
 
@@ -132,6 +210,15 @@ class ContextGovernanceConfig:
     max_tool_result_chars: int
     context_window_tokens: int | None = None
     max_tokens: int | None = None
+    # Target free input tokens after compaction, beyond any pending input.
+    # Charged against foreground replay headroom only; 0 disables the target.
+    next_turn_input_reserve_tokens: int = 0
+    # Minimum of recent verbatim history to keep after session compaction,
+    # counting only the replayable raw tail (never the summary, prompt, or
+    # fresh delta). Session compaction (idle/manual/SDK) skips rather than
+    # shrink below it; in-turn context-pressure compaction ignores it so a
+    # feasible turn is never blocked. 0 disables the floor.
+    min_verbatim_tail_tokens: int = 0
 
 
 @dataclass(slots=True)
@@ -146,6 +233,14 @@ class ContextCompactionState:
     consolidate_history: HistoryConsolidator
     consolidate_provider_compaction: ProviderCompactionConsolidator | None
     summary_checkpoint: SessionSummaryCheckpoint | None = None
+    compactor_input_budget: CompactorInputBudget | None = None
+    #: Raw transcript index below which ``active_summary`` already carries the
+    #: evidence. ``accepted_messages`` is the model-facing request (a summary
+    #: wrapper, protected tail, continuation, ...) and is never a raw index;
+    #: ``raw_accepted_boundary`` is the raw end of accepted history. In-turn
+    #: compaction summarizes only ``raw[raw_summarized_boundary:cut]`` so each
+    #: accepted message is summarized once or kept verbatim in replay.
+    raw_summarized_boundary: int = 0
 
     @classmethod
     def from_transcript(
@@ -154,12 +249,16 @@ class ContextCompactionState:
         transcript_builder: TranscriptBuilder,
         consolidate_history: HistoryConsolidator,
         consolidate_provider_compaction: ProviderCompactionConsolidator | None,
+        compactor_input_budget: CompactorInputBudget | None = None,
     ) -> tuple[list[dict[str, Any]], ContextCompactionState]:
         """Build the raw transcript and its initial H/delta boundary."""
         messages = list(transcript_builder(transcript_input))
         accepted_history_boundary = 1 + len(transcript_input.history)
 
-        def build_summary_transcript(summary: str) -> list[dict[str, Any]]:
+        def build_summary_transcript(summary: str, last_active: datetime) -> list[dict[str, Any]]:
+            # ``last_active`` is the single stable stamp shared by the in-turn
+            # rendering and the persisted checkpoint, so the next turn's system
+            # prompt (and its prompt-cache prefix) is byte-identical.
             return transcript_builder(
                 replace(
                     transcript_input,
@@ -168,7 +267,7 @@ class ContextCompactionState:
                     media=None,
                     session_summary={
                         "text": summary,
-                        "last_active": datetime.now().astimezone().isoformat(),
+                        "last_active": last_active.astimezone().isoformat(),
                     },
                     runtime_context_blocks=None,
                 )
@@ -186,6 +285,7 @@ class ContextCompactionState:
             summary_transcript_builder=build_summary_transcript,
             consolidate_history=consolidate_history,
             consolidate_provider_compaction=consolidate_provider_compaction,
+            compactor_input_budget=compactor_input_budget,
         )
 
     @classmethod
@@ -194,6 +294,7 @@ class ContextCompactionState:
         messages: list[dict[str, Any]],
         consolidate_history: HistoryConsolidator,
         consolidate_provider_compaction: ProviderCompactionConsolidator | None,
+        compactor_input_budget: CompactorInputBudget | None = None,
     ) -> ContextCompactionState:
         """Create compaction state for a standalone runner transcript."""
         raw_messages = messages
@@ -203,7 +304,9 @@ class ContextCompactionState:
                 break
             instruction_prefix.append(dict(message))
 
-        def build_summary_transcript(summary: str) -> list[dict[str, Any]]:
+        def build_summary_transcript(summary: str, _last_active: datetime) -> list[dict[str, Any]]:
+            # The standalone runner has no stamped system prompt; the shared
+            # stamp is accepted for a uniform builder signature and ignored.
             archived_context = (
                 "[Archived Context Summary]\n\n"
                 "Previous conversation summary:\n"
@@ -227,6 +330,7 @@ class ContextCompactionState:
             summary_transcript_builder=build_summary_transcript,
             consolidate_history=consolidate_history,
             consolidate_provider_compaction=consolidate_provider_compaction,
+            compactor_input_budget=compactor_input_budget,
         )
 
     def request_messages(
@@ -558,9 +662,30 @@ class ContextGovernor:
     def _summary_transcript(
         compaction: ContextCompactionState,
         summary: str,
+        last_active: datetime,
     ) -> list[dict[str, Any]]:
         """Rebuild only the stable system prefix around a replacement summary."""
-        return compaction.summary_transcript_builder(summary)
+        return compaction.summary_transcript_builder(summary, last_active)
+
+    @staticmethod
+    def _carried_summary_last_active(
+        compaction: ContextCompactionState,
+    ) -> datetime:
+        """The stable stamp committed with the summary a carried prefix holds.
+
+        Every in-turn summary commit (local pressure compaction and
+        provider-native compaction) stores the summary together with its
+        checkpoint stamp. A re-rendering of the already-committed summary must
+        reuse that exact value: a fresh stamp would diverge from the rendering
+        the checkpoint persists for the next turn.
+        """
+        checkpoint = compaction.summary_checkpoint
+        if checkpoint is None or checkpoint.last_active is None:
+            raise RuntimeError(
+                "carried summary prefix requires a committed summary checkpoint "
+                "with its stable last-active stamp"
+            )
+        return checkpoint.last_active
 
     async def summarize_provider_compaction(
         self,
@@ -621,10 +746,457 @@ class ContextGovernor:
         if not summary:
             return
         compaction.active_summary = summary
+        compaction.raw_summarized_boundary = max(
+            compaction.raw_summarized_boundary, transcript_boundary,
+        )
+        # One stable stamp, like the local in-turn commit: any later in-turn
+        # re-rendering of this summary (a carried prefix of a pressure
+        # compaction) and the persisted checkpoint share this value, so the
+        # rendering the checkpoint persists is never re-stamped.
         compaction.summary_checkpoint = SessionSummaryCheckpoint(
             summary=summary,
             transcript_boundary=transcript_boundary,
+            last_active=datetime.now().astimezone(),
         )
+
+    @staticmethod
+    def legal_cut_indices(raw: list[dict[str, Any]], boundary: int) -> list[bool]:
+        """Mark raw indices where the tail starting there keeps every tool pair whole.
+
+        A tail ``raw[i:boundary]`` is legal when each tool result it contains
+        is owned by an assistant message inside the same tail; a result whose
+        call sits before ``i`` (or has no call at all) would be split across
+        the compaction boundary.
+        """
+        last_declared: dict[str, int] = {}
+        owning_call: list[int | None] = [None] * boundary
+        for index, message in enumerate(raw[:boundary]):
+            role = message.get("role")
+            if role == "assistant":
+                for raw_call in cast(list[object], message.get("tool_calls") or []):
+                    call = cast(dict[str, Any], raw_call) if isinstance(raw_call, dict) else None
+                    if call is not None and call.get("id"):
+                        last_declared[str(call["id"])] = index
+            elif role == "tool":
+                tool_call_id = message.get("tool_call_id")
+                owning_call[index] = (
+                    last_declared.get(str(tool_call_id)) if tool_call_id else None
+                )
+        legal = [True] * boundary
+        suffix_min: int | None = None
+        for index in range(boundary - 1, -1, -1):
+            call = owning_call[index]
+            if call is None and raw[index].get("role") == "tool":
+                value: int | None = -1
+            elif call is not None:
+                value = call
+            else:
+                value = suffix_min
+            if value is not None and (suffix_min is None or value < suffix_min):
+                suffix_min = value
+            legal[index] = suffix_min is None or suffix_min >= index
+        return legal
+
+    def _plan_prefix_cut(
+        self,
+        state: ModelRequestState,
+        compaction: ContextCompactionState,
+        delta_messages: list[dict[str, Any]],
+        tool_definitions: list[dict[str, Any]] | None,
+    ) -> PrefixCutResult:
+        """Run the shared prefix-selection planner for one in-turn request.
+
+        Like session planning, the planner does not gate the cut on
+        single-request compactor capacity: the shared prefix execution
+        (``Consolidator.summarize_selected_prefix``) sizes the exact prefix
+        request and stages oversized prefixes under the same budget rules.
+        """
+        if compaction.compactor_input_budget is None:
+            return PrefixCutResult(cut=None, reason="no_capacity")
+        # ``accepted_messages`` is model-facing; after a compaction its length
+        # no longer indexes the raw transcript. Plan on explicit raw bounds.
+        return self.select_prefix_cut(
+            state.config,
+            compaction.raw_messages,
+            compaction.raw_accepted_boundary,
+            compaction.compactor_input_budget,
+            # Capacity sizing only: the shared stamp's value does not change
+            # the rendered prefix length, so any current timestamp suffices.
+            compaction.summary_transcript_builder("", datetime.now().astimezone()),
+            compaction.active_summary,
+            delta_messages,
+            tool_definitions,
+            next_turn_input_reserve_tokens=state.config.next_turn_input_reserve_tokens,
+            check_prefix_capacity=False,
+            prefix_start=compaction.raw_summarized_boundary,
+        )
+
+    def _select_prefix_cut(
+        self,
+        state: ModelRequestState,
+        compaction: ContextCompactionState,
+        delta_messages: list[dict[str, Any]],
+        tool_definitions: list[dict[str, Any]] | None,
+    ) -> int | None:
+        return self._plan_prefix_cut(
+            state, compaction, delta_messages, tool_definitions,
+        ).cut
+
+    def select_prefix_cut(
+        self,
+        config: ContextGovernanceConfig,
+        raw: list[dict[str, Any]],
+        delta_start: int,
+        budget: CompactorInputBudget | None,
+        wrapper: list[dict[str, Any]],
+        prior_summary: str | None,
+        delta_messages: list[dict[str, Any]],
+        tool_definitions: list[dict[str, Any]] | None,
+        *,
+        session_compaction: bool = False,
+        next_turn_input_reserve_tokens: int = 0,
+        check_prefix_capacity: bool = True,
+        prefix_start: int = 0,
+    ) -> PrefixCutResult:
+        """Choose the oldest raw prefix to compact, protecting a verbatim tail.
+
+        ``prefix_start`` is the raw index already carried by *prior_summary*;
+        only ``raw[prefix_start:cut]`` is new prefix evidence, so a cut must
+        lie strictly after it and only that range counts as prefix cost.
+
+        Returns a :class:`PrefixCutResult` whose ``cut`` is the raw transcript
+        index ``i`` where compaction stops: the
+        prefix ``raw[:i]`` is summarized while the tail between ``i`` and the
+        unsent delta is kept verbatim. Probe the oldest legal boundary satisfying
+        the additive replay budget and any session floor using the projected
+        request (summary transcript, protected tail, continuation, unsent delta,
+        tools, and the summary's reserved output). On a projected replay budget
+        mismatch, session compaction can try a bounded number of later qualifying
+        boundaries. In-turn compaction makes only one probe. The compacted
+        prefix must additionally fit the compactor's actual input budget
+        (window minus reserved output, summarization prompt, and the prior
+        summary). Any newer cut compacts a larger prefix, so when the most
+        protective cut fails the compactor budget no useful cut exists. If
+        either budget check fails, the caller chooses its usual fallback.
+        Session callers may disable the additive prefix check and instead size
+        the exact prefix request or partition it into separately sized stages.
+
+        When no cut is selected, ``reason`` carries a stable code (see
+        :class:`PrefixCutResult`) so session compaction can tell a history
+        that is already at or below the configured verbatim-tail floor
+        apart from a genuine no-legal-cut or budget rejection.
+
+        ``raw`` is the transcript being compacted, supplied without the
+        post-compaction replay wrapper. The *wrapper* is only the replay
+        prefix the next request carries after compaction, so it is charged
+        against the replay headroom (and the probe) but never against the
+        compactor's prefix capacity, whose request is the prepared prefix
+        plus the summarization prompt.
+
+        A legal boundary does not split a tool call from its result. In-turn
+        compaction may cut at any legal boundary. Session compaction cuts at
+        user turns or, with a positive verbatim-tail floor, also at assistant
+        messages (including mid-turn tool calls). The committed checkpoint
+        preserves that assistant-leading tail on replay. With the floor
+        disabled, session compaction keeps the legacy user-boundary sizing.
+
+        ``next_turn_input_reserve_tokens`` targets that many free foreground
+        input tokens after replay, including any unsent delta in the replay
+        cost. If no legal cut meets the target, take the most headroom
+        available without violating the hard replay budget or session tail
+        floor. The reserve never reduces compactor capacity.
+
+        A positive reserve uses a bounded number of projected replay probes.
+        It probes the additive-estimate target, the shortest eligible tail when
+        that target misses, and a capped binary search between them. The
+        search assumes headroom grows as the tail gets shorter. The
+        estimator need not be monotone, so this is approximate: it may keep
+        a shorter tail than necessary or miss an unprobed cut that meets the
+        target. Each chosen cut has passed its own projected replay probe.
+        If no probed cut fits the hard budget, it also probes the same oldest
+        cuts the zero-reserve policy would try.
+        """
+        if budget is None or not config.context_window_tokens:
+            return PrefixCutResult(cut=None, reason="no_capacity")
+        floor = config.min_verbatim_tail_tokens if session_compaction else 0
+        if delta_start < (2 if session_compaction else 3):
+            # A thin history can never be cut; when it already sits at or
+            # below the session floor, the additive sizing alone says so.
+            # Policy is unchanged: both outcomes leave the history intact.
+            if session_compaction and floor > 0:
+                total_cost = sum(estimate_message_tokens(message) for message in raw[:delta_start])
+                if total_cost <= floor:
+                    return PrefixCutResult(cut=None, reason="below_floor", history_tokens=total_cost)
+            return PrefixCutResult(cut=None, reason="no_history")
+        input_budget = self.input_budget(config)
+        if input_budget <= 0:
+            return PrefixCutResult(cut=None, reason="no_capacity")
+        reserve = max(0, next_turn_input_reserve_tokens)
+
+        # Foreground headroom for the protected tail: everything the
+        # post-compaction request carries besides the tail itself.
+        wrapper_cost, _ = estimate_prompt_tokens_chain(
+            config.provider, config.model, wrapper, None,
+        )
+        delta_cost, _ = estimate_prompt_tokens_chain(
+            config.provider, config.model, delta_messages, None,
+        )
+        tools_cost, _ = estimate_prompt_tokens_chain(
+            config.provider, config.model, [], tool_definitions,
+        )
+        continuation: list[dict[str, Any]] = (
+            []
+            if any(message.get("role") == "user" for message in delta_messages)
+            else [{"role": "user", "content": SUMMARY_CONTINUATION_TEXT}]
+        )
+        continuation_cost, _ = estimate_prompt_tokens_chain(
+            config.provider, config.model, continuation, None,
+        )
+        tail_budget = (
+            input_budget
+            - wrapper_cost
+            - delta_cost
+            - tools_cost
+            - continuation_cost
+            - budget.max_summary_tokens
+        )
+        if tail_budget <= 0:
+            return PrefixCutResult(cut=None, reason="no_capacity")
+
+        prior_summary_cost = 0
+        if prior_summary:
+            prior_summary_cost, _ = estimate_prompt_tokens_chain(
+                config.provider,
+                config.model,
+                [{"role": "user", "content": prior_summary}],
+                None,
+            )
+        prefix_capacity = (
+            budget.input_budget - budget.fixed_overhead_tokens - prior_summary_cost
+        )
+        if check_prefix_capacity and prefix_capacity <= 0:
+            return PrefixCutResult(cut=None, reason="no_capacity")
+
+        # A positive session floor counts only replayable history and must
+        # still leave a nonempty history prefix to summarize.
+        first_cut = max(1 if session_compaction else 2, prefix_start + 1)
+        if first_cut >= delta_start:
+            return PrefixCutResult(cut=None, reason="no_legal_cut")
+        legal = self.legal_cut_indices(raw, delta_start)
+        # Messages before prefix_start are already summarized: they are
+        # neither new prefix nor replayed tail, so they cost nothing here.
+        costs = [0] * prefix_start + [
+            estimate_message_tokens(message) for message in raw[prefix_start:delta_start]
+        ]
+        total_cost = sum(costs)
+        if floor > 0 and total_cost <= floor:
+            # The per-message sizing already proved the whole replayable
+            # history fits the floor; do not re-tokenize it. Report the no-op
+            # even when the floor itself exceeds the tail headroom, because
+            # the distinguishing fact is that there is nothing to archive.
+            return PrefixCutResult(cut=None, reason="below_floor", history_tokens=total_cost)
+        if floor > tail_budget:
+            return PrefixCutResult(cut=None, reason="no_legal_cut")
+        # Zero-reserve probes only the oldest qualifying cuts. A reserve may
+        # need a later cut, so it collects all of them cheaply and probes a
+        # bounded subset in _select_reserve_cut.
+        probe_limit = _SESSION_REPLAY_PROBE_LIMIT if session_compaction else 1
+        candidates: deque[tuple[int, int]] = deque(maxlen=None if reserve else probe_limit)
+        tail_cost = 0
+        for index in range(delta_start - 1, first_cut - 1, -1):
+            tail_cost += costs[index]
+            if tail_cost > tail_budget:
+                break
+            if tail_cost >= floor and legal[index] and (
+                not session_compaction
+                or raw[index].get("role") == "user"
+                or (floor > 0 and raw[index].get("role") == "assistant")
+            ):
+                # Walking backward leaves the oldest qualifying cuts at the front.
+                candidates.appendleft((index, tail_cost))
+        if not candidates:
+            return PrefixCutResult(cut=None, reason="no_legal_cut")
+        if reserve:
+            ordered = list(candidates)
+            if check_prefix_capacity:
+                # Newer cuts compact larger prefixes, so capacity keeps a
+                # leading run of the oldest-first candidates.
+                ordered = [
+                    item for item in ordered if total_cost - item[1] <= prefix_capacity
+                ]
+                if not ordered:
+                    return PrefixCutResult(cut=None, reason="compactor_over_budget")
+            return self._select_reserve_cut(
+                config, raw, delta_start, ordered, wrapper, continuation,
+                delta_messages, tool_definitions, budget.max_summary_tokens,
+                input_budget, reserve, tail_budget, probe_limit,
+            )
+        rejected_probes = 0
+        last_required = 0
+        for cut, cut_tail_cost in candidates:
+            if check_prefix_capacity and total_cost - cut_tail_cost > prefix_capacity:
+                # A later cut would compact an even larger prefix.
+                return PrefixCutResult(cut=None, reason="compactor_over_budget")
+            tail = raw[cut:delta_start]
+            if find_legal_message_start(tail) != 0:
+                return PrefixCutResult(cut=None, reason="no_legal_cut")
+            _probe, probe_cost = self.projected_replay_request(
+                config, wrapper, tail, continuation, delta_messages, tool_definitions,
+            )
+            replay_cost = probe_cost + budget.max_summary_tokens
+            if replay_cost <= input_budget:
+                return PrefixCutResult(cut=cut)
+            last_required = replay_cost
+            rejected_probes += 1
+        if rejected_probes:
+            # The caller renders the estimate/budget diagnostics; the planner
+            # stays silent so a session skip is not logged twice.
+            return PrefixCutResult(
+                cut=None, reason="replay_over_budget",
+                rejected_probes=rejected_probes,
+                last_required_tokens=last_required,
+                input_budget_tokens=input_budget,
+            )
+        return PrefixCutResult(cut=None, reason="no_legal_cut")
+
+    def _select_reserve_cut(
+        self,
+        config: ContextGovernanceConfig,
+        raw: list[dict[str, Any]],
+        delta_start: int,
+        candidates: list[tuple[int, int]],
+        wrapper: list[dict[str, Any]],
+        continuation: list[dict[str, Any]],
+        delta_messages: list[dict[str, Any]],
+        tool_definitions: list[dict[str, Any]] | None,
+        max_summary_tokens: int,
+        input_budget: int,
+        reserve: int,
+        tail_budget: int,
+        fallback_probes: int,
+    ) -> PrefixCutResult:
+        """Choose a cut for a positive reserve with a bounded number of probes.
+
+        ``candidates`` lists qualifying ``(cut, tail_cost)`` pairs from oldest
+        to newest, so tails get shorter. See :meth:`select_prefix_cut`.
+        """
+        headrooms: dict[int, int | None] = {}
+        last_required = 0
+
+        def probe(position: int) -> int | None:
+            nonlocal last_required
+            if position not in headrooms:
+                tail = raw[candidates[position][0]:delta_start]
+                if find_legal_message_start(tail) != 0:
+                    # Never accept a tail that would not replay as is.
+                    headrooms[position] = None
+                else:
+                    _probe, probe_cost = self.projected_replay_request(
+                        config, wrapper, tail, continuation, delta_messages, tool_definitions,
+                    )
+                    last_required = probe_cost + max_summary_tokens
+                    headrooms[position] = input_budget - last_required
+            return headrooms[position]
+
+        def meets(position: int) -> bool:
+            headroom = probe(position)
+            return headroom is not None and headroom >= reserve
+
+        last = len(candidates) - 1
+        # Additive guess: the oldest cut whose tail leaves the target free.
+        guess = next(
+            (
+                position for position, (_cut, tail_cost) in enumerate(candidates)
+                if tail_budget - tail_cost >= reserve
+            ),
+            last,
+        )
+        if meets(guess):
+            low, high = 0, guess
+        elif guess < last and meets(last):
+            low, high = guess + 1, last
+        else:
+            low = high = None
+        if high is not None:
+            # Find the oldest cut that meets the target if headroom is
+            # monotone. ``high`` always stays a validated cut.
+            searches = 0
+            while low < high and searches < _RESERVE_SEARCH_PROBE_LIMIT:
+                middle = (low + high) // 2
+                searches += 1
+                if meets(middle):
+                    high = middle
+                else:
+                    low = middle + 1
+            return PrefixCutResult(
+                cut=candidates[high][0],
+                target_headroom_tokens=reserve,
+                achieved_headroom_tokens=headrooms[high],
+            )
+
+        def best_fit() -> int | None:
+            fitting = [
+                position for position, headroom in headrooms.items()
+                if headroom is not None and headroom >= 0
+            ]
+            # Most headroom; on a tie keep the older cut and its longer tail.
+            return max(fitting, key=lambda p: (headrooms[p], -p), default=None)
+
+        chosen = best_fit()
+        if chosen is None:
+            # A nonmonotone estimate may still fit an older cut. Retry the
+            # cuts the zero-reserve policy probes, so a reserve never loses a
+            # cut that policy would accept.
+            for position in range(min(fallback_probes, len(candidates))):
+                headroom = probe(position)
+                if headroom is not None and headroom >= 0:
+                    break
+            chosen = best_fit()
+        if chosen is not None:
+            return PrefixCutResult(
+                cut=candidates[chosen][0],
+                target_headroom_tokens=reserve,
+                achieved_headroom_tokens=headrooms[chosen],
+            )
+        rejected = sum(headroom is not None for headroom in headrooms.values())
+        if rejected:
+            return PrefixCutResult(
+                cut=None, reason="replay_over_budget",
+                rejected_probes=rejected,
+                last_required_tokens=last_required,
+                input_budget_tokens=input_budget,
+            )
+        return PrefixCutResult(cut=None, reason="no_legal_cut")
+
+    def projected_replay_request(
+        self,
+        config: ContextGovernanceConfig,
+        wrapper: list[dict[str, Any]],
+        tail: list[dict[str, Any]],
+        continuation: list[dict[str, Any]],
+        delta: list[dict[str, Any]],
+        tool_definitions: list[dict[str, Any]] | None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Prepare and estimate the post-compaction replay request.
+
+        One shared projection of the retained replay: the post-compaction
+        prefix (*wrapper*), the verbatim protected *tail*, the resumption
+        *continuation*, and the unsent *delta*. The foreground/session
+        planning probes and the session staged replay-fit check size the same
+        request through this single method, so a cut admitted by the planner
+        and the staged checkpoint check can never disagree on what the next
+        replay carries.
+        """
+        prepared = self.prepare_messages_for_model(config, [
+            *wrapper,
+            *tail,
+            *continuation,
+            *delta,
+        ])
+        cost, _ = estimate_prompt_tokens_chain(
+            config.provider, config.model, prepared, tool_definitions,
+        )
+        return prepared, cost
 
     async def _compact_request_history(
         self,
@@ -635,32 +1207,124 @@ class ContextGovernor:
         *,
         tool_definitions: list[dict[str, Any]] | None,
     ) -> list[dict[str, Any]]:
+        """Compact under context pressure, sharing the session prefix path.
+
+        A selected cut runs the same machinery session compaction uses: the
+        shared planner, the same model-facing prefix preparation, and the
+        same shared prefix execution the session path calls (in production
+        both routes bind ``Consolidator.summarize_selected_prefix``),
+        including its compactor budget and staging rules. Only when prefix
+        selection fails may the emergency method differ: summarizing the
+        whole accepted history instead of a selected prefix, still through
+        the same strict execution, so in-turn compaction never substitutes
+        a raw checkpoint. A summarizer that produces no checkpoint is a
+        summary/store/provider failure, not a budget condition, and never
+        falls back silently.
+        """
         measured, _source = pressure
-        compaction_id = uuid4().hex
-        await state.events.emit(
-            ContextCompactionEvent(compaction_id=compaction_id, phase="started", reason="context_pressure"),
-        )
+        lifecycle = CompactionLifecycle(state.events, reason="context_pressure")
+        await lifecycle.started()
         try:
             delta_messages = await self.prepare_in_background(
                 compaction.delta_after_accepted, messages,
             )
+            plan = await self.prepare_in_background(
+                self._plan_prefix_cut, state, compaction, delta_messages,
+                tool_definitions,
+            )
+            raw = compaction.raw_messages
+            # Raw bounds, never len(accepted_messages): accepted history is the
+            # model-facing request and diverges from raw after a compaction.
+            summarized_end = compaction.raw_summarized_boundary
+            accepted_end = compaction.raw_accepted_boundary
+            cut = plan.cut
+            if cut is not None and not summarized_end < cut <= accepted_end:
+                raise RuntimeError(
+                    f"prefix cut {cut} outside unsummarized accepted history "
+                    f"[{summarized_end}, {accepted_end}]"
+                )
+            # raw[:summarized_end] is carried only by the active summary. The
+            # compactor reads that carry from the prefix's instruction
+            # messages, so stand its model-facing replacement in front of the
+            # new evidence, as accepted history did, instead of raw text.
+            carried_prefix = (
+                await self.prepare_in_background(
+                    self._summary_transcript,
+                    compaction,
+                    compaction.active_summary,
+                    # Re-render the already-committed summary with its own
+                    # checkpoint stamp, never a fresh one, so the compactor's
+                    # prefix matches the rendering the checkpoint persists.
+                    self._carried_summary_last_active(compaction),
+                )
+                if summarized_end > 0 and compaction.active_summary
+                else []
+            )
+            if cut is None:
+                # Prefix selection failed: the only case where the emergency
+                # full-history summarization runs. The planner's stable reason
+                # says why no prefix was viable.
+                prefix_source = [*carried_prefix, *raw[summarized_end:accepted_end]]
+                protected_tail: list[dict[str, Any]] = []
+                logger.info(
+                    "Context-pressure compaction {}: no viable prefix cut ({}); "
+                    "summarizing the full accepted history",
+                    lifecycle.compaction_id, plan.reason,
+                )
+            else:
+                # The prior summary already carries raw[:summarized_end].
+                prefix_source = [*carried_prefix, *raw[summarized_end:cut]]
+                protected_tail = raw[cut:accepted_end]
             consolidation_prefix = await self.prepare_in_background(
                 self.prepare_messages_for_model, state.config,
-                compaction.accepted_messages,
+                prefix_source,
             )
-            summary = await compaction.consolidate_history(
-                await self.prepare_in_background(deepcopy, consolidation_prefix),
-                compaction.active_summary,
-            )
+            if (
+                cut is None
+                and compaction.active_summary
+                and summarized_end > 0
+                and not any(
+                    message.get("role") not in {"system", "developer"}
+                    for message in consolidation_prefix
+                )
+            ):
+                # Everything accepted is already carried by the checkpoint
+                # (e.g. after provider-native compaction): replay it as is.
+                summary: str | None = compaction.active_summary
+            else:
+                summary = await compaction.consolidate_history(
+                    await self.prepare_in_background(deepcopy, consolidation_prefix),
+                    # The in-turn prefix already contains the active summary
+                    # in its instructions, including when resuming a session.
+                    # A separate carry would duplicate it in the first stage.
+                    None,
+                    compaction.compactor_input_budget,
+                )
             if not summary:
-                raise ContextWindowExceededError(
+                if cut is None and plan.reason in {"no_history", "no_capacity", "below_floor"}:
+                    # Nothing was compactable: the request is genuinely over
+                    # its budget.
+                    raise ContextWindowExceededError(
+                        session_key=state.config.session_key,
+                        estimated_tokens=measured,
+                        input_budget=self.input_budget(state.config),
+                        source=_source,
+                    )
+                # A viable cut (or the emergency attempt) produced no
+                # checkpoint: a summary/store/provider failure, reported as
+                # such — never as a budget failure or a silent re-fallback.
+                raise CompactionSummaryError(
                     session_key=state.config.session_key,
-                    estimated_tokens=measured,
-                    input_budget=self.input_budget(state.config),
-                    source=_source,
+                    planner_reason=plan.reason,
                 )
 
             compaction.active_summary = summary
+            # One stable "last active" stamp for the replacement summary, passed
+            # to both the in-turn system-prefix rendering and the checkpoint so
+            # the rendered prompt, the checkpoint and the persisted replay carry
+            # one value and the next turn's system prompt (and its prompt-cache
+            # prefix) is byte-identical at the turn boundary.
+            summary_last_active = datetime.now().astimezone()
             # Fresh user input defines the next task. Only ongoing work without
             # new user input needs a temporary instruction to resume after H is replaced.
             continuation = (
@@ -669,12 +1333,13 @@ class ContextGovernor:
                 else [{"role": "user", "content": SUMMARY_CONTINUATION_TEXT}]
             )
             summary_transcript = await self.prepare_in_background(
-                self._summary_transcript, compaction, summary,
+                self._summary_transcript, compaction, summary, summary_last_active,
             )
             prepared = await self.prepare_in_background(
                 self.prepare_messages_for_model, state.config,
                 [
                     *summary_transcript,
+                    *protected_tail,
                     *continuation,
                     *delta_messages,
                 ],
@@ -696,29 +1361,22 @@ class ContextGovernor:
             # establish a new provider-owned state at the rewritten boundary.
             state.conversation.replace_transcript(compaction.raw_messages)
             state.usage = None
+            summarized_through = cut if cut is not None else accepted_end
+            compaction.raw_summarized_boundary = summarized_through
             compaction.summary_checkpoint = SessionSummaryCheckpoint(
                 summary=summary,
-                transcript_boundary=compaction.raw_accepted_boundary,
+                transcript_boundary=summarized_through,
+                last_active=summary_last_active,
             )
         except (Exception, asyncio.CancelledError) as exc:
-            await state.events.emit(
-                ContextCompactionEvent(
-                    compaction_id=compaction_id,
-                    phase="cancelled" if isinstance(exc, asyncio.CancelledError) else "failed",
-                    reason="context_pressure",
-                ),
+            await lifecycle.finished(
+                "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed",
             )
             raise
         async def publish_success() -> None:
             if (sources := drain_system_sources()) is not None:
                 await state.events.emit(sources)
-            await state.events.emit(
-                ContextCompactionEvent(
-                    compaction_id=compaction_id,
-                    phase="succeeded",
-                    reason="context_pressure",
-                ),
-            )
+            await lifecycle.finished("succeeded")
 
         await shield_and_drain(publish_success())
         return prepared

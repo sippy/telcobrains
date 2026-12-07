@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
+from uuid import uuid4
 
 from loguru import logger
 
@@ -133,3 +134,38 @@ class EventSink:
 
 
 NO_EVENTS = EventSink()
+
+
+@dataclass(slots=True)
+class CompactionLifecycle:
+    """Correlate one compaction's lifecycle events under a single id.
+
+    Shared by the turn-owned context-pressure compaction and the session
+    (idle/manual) compaction so both announce ``started`` and exactly one
+    terminal phase for the same ``compaction_id``. Token diagnostics stay
+    caller-owned: a turn reports request (measured) tokens against its input
+    budget, a session reports estimated replay prompt tokens — never the same
+    numbers in the same field.
+    """
+
+    events: EventSink
+    compaction_id: str = field(default_factory=lambda: uuid4().hex)
+    reason: CompactionReason | None = None
+    notify: bool = False
+
+    def event(
+        self,
+        phase: Literal["started", "succeeded", "failed", "cancelled"],
+    ) -> ContextCompactionEvent:
+        return ContextCompactionEvent(
+            self.compaction_id, phase, notify=self.notify, reason=self.reason,
+        )
+
+    async def started(self) -> None:
+        await self.events.emit(self.event("started"))
+
+    async def finished(
+        self,
+        phase: Literal["succeeded", "failed", "cancelled"],
+    ) -> None:
+        await self.events.emit(self.event(phase))

@@ -26,10 +26,33 @@ class SessionSummary(TypedDict):
 
 @dataclass(frozen=True, slots=True)
 class SessionSummaryCheckpoint:
-    """A replacement summary and the raw transcript boundary it covers."""
+    """A replacement summary and the raw transcript boundary it covers.
+
+    ``last_active`` is the single stable stamp shared by the in-turn summary
+    rendering and the persisted checkpoint, so the system prompt (and its
+    prompt-cache prefix) is byte-identical across the turn boundary. ``None``
+    lets the persisting route fall back to the session's updated time.
+    """
 
     summary: str
     transcript_boundary: int
+    last_active: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CompactorInputBudget:
+    """The history consolidator's actual input capacity for a transcript prefix.
+
+    ``input_budget`` is the compactor's context window minus its reserved
+    output (mirroring ``Consolidator.summarize_transcript``). ``fixed_overhead_tokens``
+    covers the summarization prompt and the tool definitions offered to the
+    compactor. ``max_summary_tokens`` caps the summary the compactor can emit;
+    the foreground reserves it when checking headroom for a retained tail.
+    """
+
+    input_budget: int
+    fixed_overhead_tokens: int
+    max_summary_tokens: int
 
 
 def session_summary_from_metadata(

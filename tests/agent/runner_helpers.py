@@ -5,14 +5,16 @@ from typing import Any
 from nanobot.agent.runner import AgentRunSpec
 from nanobot.config.schema import AgentDefaults
 from nanobot.providers.base import GenerationSettings, LLMProvider
+from nanobot.session.summary import CompactorInputBudget
 from nanobot.utils.llm_runtime import LLMRuntime
 
 
 async def failed_test_consolidator(
     _messages: list[dict[str, Any]],
     _previous_summary: str | None,
+    _budget: CompactorInputBudget | None = None,
 ) -> None:
-    """Model a failed summary and raw fallback in tests not exercising compaction."""
+    """Model a failed summary in tests not exercising compaction."""
 
 
 def make_run_spec(provider: LLMProvider, **kwargs: Any) -> AgentRunSpec:

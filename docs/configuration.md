@@ -1421,7 +1421,7 @@ Existing configs do not need to change. Direct `agents.defaults.model`, `provide
 
 </details>
 
-`modelPresets` is a top-level object. Each key (`fast`, `deep`, `coding`, etc.) is the preset's one canonical name: it is shown in the interface, passed to `/model <name>`, and referenced by defaults, fallbacks, sessions, and Dream. New and renamed presets must be unique ignoring case. Existing keys accepted by earlier releases remain loadable so upgrades do not break startup. Each preset supports:
+`modelPresets` is a top-level object. Each key (`fast`, `deep`, `coding`, etc.) is the preset's one canonical name: it is shown in the interface, passed to `/model <name>`, and referenced by defaults, fallbacks, sessions, Dream, and the compactor. New and renamed presets must be unique ignoring case. Existing keys accepted by earlier releases remain loadable so upgrades do not break startup. Each preset supports:
 
 Older configs may still contain a `label` inside a preset. It is accepted when loading for compatibility but ignored; the object key remains the canonical name.
 
@@ -2572,6 +2572,56 @@ If your provider retains its prompt cache longer, you can increase the idle time
 The compacted context remains available after restarting nanobot.
 
 Use `/compact` in chat to compact the current session without waiting for the idle threshold.
+
+## Compactor
+
+By default, compaction calls (context-pressure compaction, provider-native local summarization, manual `/compact`, SDK session compaction, and idle archival) run on the same model preset as the session's foreground turn. To route only those summarization calls to a dedicated model, configure the endpoint on a provider and select it from a named preset:
+
+```json
+{
+  "providers": {
+    "custom": { "apiBase": "http://localhost:8082/v1", "apiKey": "local" }
+  },
+  "modelPresets": {
+    "compactor": {
+      "model": "lfm3-1.7b-int8",
+      "provider": "custom",
+      "maxTokens": 2048,
+      "contextWindowTokens": 16384
+    }
+  },
+  "agents": {
+    "defaults": {
+      "compactor": { "modelOverride": "compactor" }
+    }
+  }
+}
+```
+
+`modelOverride` must name a preset in `modelPresets`; the implicit `default` preset is not accepted. The endpoint (`apiBase`, key) belongs to the provider entry, not the preset. Set the preset's `maxTokens` and `contextWindowTokens` to the compactor model's real limits: they bound the summarization call (input budget is window minus output limit and a safety buffer) and cap the resulting checkpoint.
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `agents.defaults.compactor.modelOverride` | `null` | Optional named model preset from `modelPresets` used for context compaction and session summarization, without changing the model doing the task. |
+| `agents.defaults.compactor.nextTurnInputReserveTokens` | `0` | Target free foreground input tokens after session compaction or local context-pressure compaction, in addition to any pending input. `0` disables the target. |
+| `agents.defaults.compactor.minVerbatimTailTokens` | `90000` | Minimum tokens of recent verbatim history to keep after session compaction, counting only the replayable tail. `0` disables the floor and keeps the legacy full-prefix fallback. |
+
+The override applies to context compaction (including subagent contexts), local summarization when the provider compacts natively, manual `/compact`, SDK session compaction, and idle archival. It changes summarization, not the model doing the task. Dream has its own `dream.modelOverride` setting. Current exception: `/new` background archival still uses the session model. When the summarization input does not fit the compactor's context window, or the compactor call fails, nanobot writes a raw checkpoint instead, the same fallback as for any model. When the compactor is a different provider than the session model, provider-native compaction summarizes the materialized transcript instead of resuming the foreign provider's private state.
+
+All three options are available in the WebUI under **Settings → System → Sessions**. The compaction model picker lists the named `modelPresets` entries, and leaving it unset keeps the session model; the next-turn reserve and the verbatim-tail floor are non-negative token counts.
+
+`nextTurnInputReserveTokens` is a best-effort target for free foreground input space after compaction. Both session compaction (idle, manual `/compact`, SDK) and local in-turn context-pressure compaction count the replay prompt and any pending input before applying the target. If no legal cut meets it, the planner chooses the legal cut that leaves the most headroom within the hard input budget. With a positive reserve, the planner checks only a bounded set of projected replay requests: its additive-estimate target, the shortest eligible tail, and a capped binary search between them. It accepts only a cut it has checked, so the choice is approximate. It may keep a shorter tail than strictly necessary. With a reserve, `/compact --dry-run` reports the estimated next-turn headroom and whether it met the target. Session compaction still honors `minVerbatimTailTokens`: it relaxes the headroom target, not the verbatim-tail floor. The reserve does not reduce the compactor's input capacity or change when context pressure triggers compaction.
+
+`minVerbatimTailTokens` is the complement of the reserve: a lower bound on how much recent history survives a session compaction, not extra input headroom. It counts only the replayable raw tail at the legal cut — never the summary, the prompt, or the fresh delta — and the reserve is separate from the floor and from any real pending input. Nanobot tries to keep the largest legal tail that fits. With a positive floor, session compaction can cut at a user turn or at an assistant message without splitting a tool call from its result. This lets it compact a long tool-heavy turn while keeping the floor: the committed checkpoint preserves the assistant-leading tail on replay. The floor applies differently by compaction path:
+
+- **Idle, manual `/compact`, and SDK session compaction** — if the history is at or below the floor, or the oldest eligible cut does not pass the final budget checks, compaction skips without changing the replayable history. With the floor enabled, `/compact` explains the skip. Idle scans remember the decision for unchanged history and sizing settings.
+- **Foreground context-pressure compaction** — the session tail floor does not apply. The planner sizes the cut against the live request and can retain a shorter tail to fit the window.
+
+Setting a floor above what a given window can retain can leave a session uncompacted until in-turn compaction handles it. The floor does not change the idle TTL.
+
+Idle, manual, and SDK compaction use one summarizer request if the prefix fits. If the prefix is too large but the protected tail fits, they can summarize it in chronological stages, carrying the previous summary forward and keeping each tool call with its results. The fallback is limited to eight stages and 30 minutes for summarization and the final replay check. It still honors the verbatim-tail floor and replay input budget, and aims for the next-turn reserve. If the prefix cannot be staged or a stage fails, neither the conversation nor the memory journal changes. On success, the saved session checkpoint is authoritative. Updating the separate memory journal for Dream is best effort: an I/O failure there is logged without undoing the checkpoint or reporting compaction as failed. `/compact --dry-run` runs the same requests without applying anything and reports timing and available usage per stage. Foreground context-pressure compaction does not use stages.
+
+A configured compactor request offers no tools: the task model's tool schemas are not sent, and tools or a `tool_choice` configured in the preset's `extraBody` are not merged into it either, so small local models cannot answer a summarization by calling tools. The no-tools contract is the configured compactor's policy and applies to every compactor request shape, including native-state (resumable) requests: provider state persists conversation items, not tool schemas, so a tool-free request still replays the prior transcript unchanged. Legacy no-override compaction is unaffected: it keeps its existing request shape, even when the session's tool registry happens to be empty, and ordinary requests keep configured `extraBody` tools and choice without the contract.
 
 ## Timezone
 

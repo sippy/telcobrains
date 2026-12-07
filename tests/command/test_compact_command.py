@@ -1,6 +1,8 @@
 import asyncio
+import json
 import sqlite3
 import threading
+from dataclasses import replace
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
@@ -8,15 +10,20 @@ import pytest
 from agent.session_helpers import run_session
 
 from nanobot.agent.loop import AgentLoop
+from nanobot.agent.memory import CompactionPreview
 from nanobot.bus.events import InboundMessage
 from nanobot.bus.outbound_events import ContextCompactionEvent
 from nanobot.bus.queue import MessageBus
 from nanobot.bus.runtime_events import TurnCompleted
-from nanobot.command.builtin import cmd_compact, cmd_stop
+from nanobot.command.builtin import _format_compact_dry_run, cmd_compact, cmd_stop
 from nanobot.command.router import CommandContext
+from nanobot.events import ContextCompactionEvent as AgentCompactionEvent
+from nanobot.events import EventSink
+from nanobot.llm_usage.types import LLMUsage
 from nanobot.providers.base import GenerationSettings, LLMResponse, ProviderConversationState
 from nanobot.runtime_context import public_history_message
 from nanobot.session.history_visibility import is_hidden_history_message
+from nanobot.session.summary import SUMMARY_CONTINUATION_TEXT
 
 
 @pytest.fixture
@@ -76,6 +83,71 @@ async def test_compact_session_io_runs_outside_event_loop(loop, monkeypatch) -> 
     assert "load" in calls and "save" in calls
     monkeypatch.undo()
     assert loop.sessions.get_or_create(key).provider_state is None
+
+
+async def test_empty_compact_with_floor_replies_without_summarizing(loop) -> None:
+    loop.compactor_min_verbatim_tail_tokens = 90_000
+    reply = await loop._process_message(
+        InboundMessage(channel="cli", sender_id="user", chat_id="empty", content="/compact"),
+        runtime=loop.llm_runtime(),
+    )
+    assert reply is not None
+    assert reply.content == "No history to compact."
+    assert loop.bus.outbound_size == 0
+    loop.provider.chat_stream_with_retry.assert_not_awaited()
+
+
+async def test_floor_skip_does_not_mark_a_replaced_session(loop, monkeypatch) -> None:
+    key = "cli:test"
+    session = loop.sessions.get_or_create(key)
+    session.add_message("user", "old question")
+    loop.sessions.save(session)
+    loop.compactor_min_verbatim_tail_tokens = 90_000
+    governor = loop.consolidator._context_governor
+    prepare = governor.prepare_in_background
+
+    async def prepare_then_reset(*args):
+        result = await prepare(*args)
+        await loop.sessions.state.reset(key)
+        return result
+
+    monkeypatch.setattr(governor, "prepare_in_background", prepare_then_reset)
+    runtime, tools, no_tool_contract, replay_config = await loop.compaction_runtime_for_session(session)
+    assert await loop.consolidator.compact_idle_session(
+        key, runtime=runtime, tools=tools, no_tool_contract=no_tool_contract, replay_config=replay_config,
+    ) == ""
+    replacement = await loop.sessions.state.get(key)
+    assert replacement.generation != session.generation
+    assert "_min_tail_skip" not in replacement.metadata
+    loop.provider.chat_stream_with_retry.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("error", "phase"), [(OSError, "failed"), (asyncio.CancelledError, "cancelled")])
+async def test_compaction_sizing_error_emits_paired_lifecycle(loop, monkeypatch, error, phase) -> None:
+    key = "cli:test"
+    session = loop.sessions.get_or_create(key)
+    session.add_message("user", "old question")
+    loop.sessions.save(session)
+    loop.compactor_min_verbatim_tail_tokens = 90_000
+    loop.provider.estimate_prompt_tokens.return_value = (100, "test")
+    monkeypatch.setattr(
+        loop.consolidator._context_governor, "prepare_in_background", AsyncMock(side_effect=error),
+    )
+    runtime, tools, no_tool_contract, replay_config = await loop.compaction_runtime_for_session(session)
+    publish = AsyncMock()
+    with pytest.raises(error):
+        await loop.consolidator.compact_idle_session(
+            key, runtime=runtime, tools=tools, no_tool_contract=no_tool_contract, replay_config=replay_config,
+            events=EventSink(publish=publish), reason="manual", notify=True,
+        )
+    started, terminal = [call.args[0] for call in publish.await_args_list]
+    assert isinstance(started, AgentCompactionEvent)
+    assert isinstance(terminal, AgentCompactionEvent)
+    assert (started.phase, terminal.phase) == ("started", phase)
+    assert started.compaction_id == terminal.compaction_id
+    assert started.reason == terminal.reason == "manual"
+    assert started.notify and terminal.notify
+    loop.provider.chat_stream_with_retry.assert_not_awaited()
 
 
 async def test_compact_lock_contention_keeps_heartbeat_running(loop) -> None:
@@ -470,3 +542,408 @@ async def test_idle_and_manual_compact_share_persisted_checkpoint(loop) -> None:
     loop.sessions.invalidate(key)
     reloaded = loop.sessions.get_or_create(key)
     assert reloaded.get_history() == []
+
+
+async def test_compact_dry_run_reports_the_real_summary_and_changes_nothing(loop) -> None:
+    key = "cli:test"
+    session = loop.sessions.get_or_create(key)
+    session.add_message("user", "first question")
+    session.add_message("assistant", "first answer")
+    session.provider_state = ProviderConversationState(
+        kind="openai_responses", provider="openai:test", model="test-model",
+        version=1, payload={"items": []},
+    )
+    loop.sessions.save(session)
+    loop.provider.estimate_prompt_tokens.return_value = (100, "test")
+    loop.provider.chat_stream_with_retry.return_value = LLMResponse(
+        content="Dry run checkpoint.",
+        finish_reason="stop",
+        usage=LLMUsage.reported(input_tokens=120, output_tokens=10).with_timing(
+            generation_ms=400, ttft_ms=50,
+        ),
+    )
+
+    reply = await loop._process_message(
+        InboundMessage(channel="cli", sender_id="user", chat_id="test",
+                       content="/compact --dry-run"),
+        runtime=loop.llm_runtime(),
+    )
+
+    assert reply is not None
+    assert reply.content.startswith("## Compaction dry run")
+    assert "- Outcome: summary generated by the compactor (discarded)" in reply.content
+    assert "- Model: `test-model`" in reply.content
+    assert "- Elapsed: " in reply.content
+    assert "- Throughput (estimate): 25.0 output tokens/s over the measured streaming generation time" in reply.content
+    assert (
+        "- Provider usage: 120 input / 10 output tokens (provider-reported; 1 summarizer call(s))"
+        in reply.content
+    )
+    assert "- Before (estimate): 2 replayable message(s)" in reply.content
+    assert "- Full unarchived prefix: 2 message(s) summarized into one checkpoint" in reply.content
+    assert "(estimate; discarded, not persisted)" in reply.content
+    assert "After, if applied (estimate)" in reply.content
+    loop.provider.chat_stream_with_retry.assert_awaited_once()
+
+    # No transcript, checkpoint, journal, provider-state, or lifecycle change:
+    # the reply only lands as the ordinary _command exchange.
+    reloaded = loop.sessions.get_or_create(key)
+    assert [m for m in reloaded.messages if not m.get("_command")] == session.messages
+    assert reloaded.last_archived == 0
+    assert reloaded.provider_state is not None
+    assert "_last_summary" not in reloaded.metadata
+    assert "_min_tail_skip" not in reloaded.metadata
+    assert loop.consolidator.store.read_unprocessed_history(0) == []
+    assert loop.bus.outbound_size == 0
+
+
+async def test_compact_dry_run_matches_the_real_compaction_request(loop) -> None:
+    key = "cli:test"
+    session = loop.sessions.get_or_create(key)
+    session.add_message("user", "first question")
+    session.add_message("assistant", "first answer")
+    loop.sessions.save(session)
+    loop.provider.estimate_prompt_tokens.return_value = (100, "test")
+
+    await loop._process_message(
+        InboundMessage(channel="cli", sender_id="user", chat_id="test",
+                       content="/compact --dry-run"),
+        runtime=loop.llm_runtime(),
+    )
+    dry_run_request = loop.provider.chat_stream_with_retry.call_args.kwargs["messages"]
+
+    await loop._process_message(
+        InboundMessage(channel="cli", sender_id="user", chat_id="test", content="/compact"),
+        runtime=loop.llm_runtime(),
+    )
+    real_request = loop.provider.chat_stream_with_retry.call_args_list[1].kwargs["messages"]
+
+    assert real_request == dry_run_request
+    assert loop.sessions.get_or_create(key).metadata["_last_summary"]["text"] == "Portable checkpoint."
+
+
+def _tool_heavy_messages() -> list[dict]:
+    """A long batch-log investigation followed by a short follow-up turn."""
+    messages = [{"role": "user", "content": "Compare the processing logs for shards 0 through 13."}]
+    for i in range(14):
+        messages.append({
+            "role": "assistant", "content": None, "tool_calls": [{
+                "id": f"call-{i}", "type": "function",
+                "function": {"name": "exec", "arguments": json.dumps({"command": f"cat shard-{i}.log"})},
+            }],
+        })
+        log = "\n".join(
+            f"2026-04-17 INFO shard={i:02} batch={batch:04} rows={batch * 17:04} status=processed"
+            for batch in range(155)
+        )
+        messages.append({"role": "tool", "tool_call_id": f"call-{i}", "name": "exec", "content": log})
+    messages.extend([
+        {"role": "assistant", "content": "done"},
+        {"role": "user", "content": "next question"},
+        {"role": "assistant", "content": "next answer"},
+    ])
+    return messages
+
+
+async def test_compact_mid_turn_cut_for_tool_heavy_first_turn_matches_dry_run(loop, monkeypatch) -> None:
+    """A tool-heavy first turn where the user-only cut cannot keep the floor.
+
+    The next user boundary keeps ~20 tokens, far below the 90k verbatim-tail
+    floor, so the legacy user-only cut would skip the compaction. The
+    tool-pair-safe assistant boundary inside the tool-heavy turn retains the
+    floor; the dry run and the real /compact must apply that identical cut,
+    and the reloaded assistant-leading tail must stay verbatim with every
+    tool pair intact.
+    """
+    key = "cli:tool-heavy"
+    session = loop.sessions.get_or_create(key)
+    session.messages = _tool_heavy_messages()
+    full_history = session.get_history()
+    loop.sessions.save(session)
+    loop.compactor_min_verbatim_tail_tokens = 90_000
+    loop.compactor_next_turn_input_reserve_tokens = 4_000
+
+    def token_cost(message: dict) -> int:
+        # Deterministic conservative byte meter, like the local fallback.
+        return 4 + sum(len(str(message[key]).encode()) for key in (
+            "content", "tool_calls", "tool_call_id", "name",
+        ) if key in message and message[key] is not None)
+
+    loop.provider.estimate_prompt_tokens = lambda messages, tools, model: (
+        sum(token_cost(message) for message in messages), "test-counter",
+    )
+    monkeypatch.setattr("nanobot.agent.context_governance.estimate_message_tokens", token_cost)
+    monkeypatch.setattr("nanobot.session.manager.estimate_message_tokens", token_cost)
+    loop.provider.chat_stream_with_retry.return_value = LLMResponse(
+        content="Mid-turn checkpoint.", finish_reason="stop",
+    )
+
+    reply = await loop._process_message(
+        InboundMessage(channel="cli", sender_id="user", chat_id="tool-heavy",
+                       content="/compact --dry-run"),
+        runtime=loop.llm_runtime(),
+    )
+
+    assert reply is not None
+    assert "- Outcome: summary generated by the compactor (discarded)" in reply.content
+    assert "- Before (estimate): 32 replayable message(s)" in reply.content
+    # Rounds 0-1 are summarized; the rest of the tool-heavy turn plus turn
+    # two stay verbatim because their ~120k tokens meet the floor and fit the
+    # replay headroom, while no user boundary does.
+    assert "- Protected prefix: 5 message(s) summarized into one checkpoint" in reply.content
+    assert "- Retained tail: 27 message(s) kept verbatim" in reply.content
+    dry_run_request = loop.provider.chat_stream_with_retry.call_args.kwargs
+
+    # Verify the dry run applied nothing durably before issuing real /compact.
+    loop.sessions.invalidate(key)
+    reloaded = loop.sessions.get_or_create(key)
+    assert reloaded.last_archived == 0
+    assert "_last_summary" not in reloaded.metadata
+    assert reloaded.get_history() == full_history
+
+    await loop._process_message(
+        InboundMessage(channel="cli", sender_id="user", chat_id="tool-heavy",
+                       content="/compact"),
+        runtime=loop.llm_runtime(),
+    )
+
+    assert loop.provider.chat_stream_with_retry.await_count == 2
+    real_request = loop.provider.chat_stream_with_retry.call_args.kwargs
+    assert real_request == dry_run_request
+    assert real_request["messages"][:-1] == full_history[:5]
+
+    loop.sessions.invalidate(key)
+    reloaded = loop.sessions.get_or_create(key)
+    assert reloaded.last_archived == 5
+    assert is_hidden_history_message(reloaded.messages[5])
+    assert reloaded.messages[5]["content"] == SUMMARY_CONTINUATION_TEXT
+    replayed = reloaded.get_history(include_runtime_context=False)
+    assert replayed == full_history[5:]
+    assert replayed[0]["role"] == "assistant"
+    assert replayed[0]["tool_calls"][0]["id"] == "call-2"
+    assert replayed[1]["tool_call_id"] == "call-2"
+    declared = {
+        call["id"]
+        for message in replayed
+        if message.get("role") == "assistant"
+        for call in message.get("tool_calls") or []
+    }
+    assert {m["tool_call_id"] for m in replayed if m.get("role") == "tool"} == declared
+
+
+async def test_compact_dry_run_matches_real_compact_with_prior_checkpoint_and_partial_cut(loop) -> None:
+    key = "cli:test"
+    session = loop.sessions.get_or_create(key)
+    session.add_message("user", "first question")
+    session.add_message("assistant", "first answer")
+    loop.sessions.save(session)
+    loop.provider.estimate_prompt_tokens.return_value = (100, "test")
+    loop.provider.chat_stream_with_retry.return_value = LLMResponse(
+        content="Prior checkpoint.", finish_reason="stop",
+    )
+    await loop._process_message(
+        InboundMessage(channel="cli", sender_id="user", chat_id="test", content="/compact"),
+        runtime=loop.llm_runtime(),
+    )
+
+    # Persist a prior command exchange inside the next archive range.
+    reloaded = await loop.sessions.state.get(key)
+    assert reloaded.last_archived == 2
+    reloaded.add_message("user", "/status", _command=True)
+    reloaded.add_message("assistant", "Status report.", _command=True)
+    reloaded.add_message("user", "second question")
+    reloaded.add_message("assistant", "second answer")
+    reloaded.add_message("user", "third question")
+    reloaded.add_message("assistant", "third answer")
+    await loop.sessions.state.finish_turn(reloaded)
+
+    loop.provider.chat_stream_with_retry.return_value = LLMResponse(
+        content="Fresh checkpoint.", finish_reason="stop",
+    )
+    reply = await loop._process_message(
+        InboundMessage(channel="cli", sender_id="user", chat_id="test",
+                       content="/compact --dry-run"),
+        runtime=loop.llm_runtime(),
+    )
+    assert reply is not None
+    assert "- Outcome: summary generated by the compactor (discarded)" in reply.content
+    # The protected cut archives the checkpoint, the command exchange, and the
+    # oldest replayable pair while keeping the newest pair verbatim.
+    assert "- Protected prefix: 5 message(s) summarized into one checkpoint" in reply.content
+    assert "- Retained tail: 2 message(s) kept verbatim" in reply.content
+
+    await loop._process_message(
+        InboundMessage(channel="cli", sender_id="user", chat_id="test", content="/compact"),
+        runtime=loop.llm_runtime(),
+    )
+    dry_run_request = loop.provider.chat_stream_with_retry.call_args_list[1].kwargs["messages"]
+    real_request = loop.provider.chat_stream_with_retry.call_args_list[2].kwargs["messages"]
+    assert real_request == dry_run_request
+
+    reloaded = loop.sessions.get_or_create(key)
+    assert reloaded.last_archived == 7
+    assert [message["content"] for message in reloaded.get_history()] == [
+        "third question", "third answer",
+    ]
+
+
+async def test_compact_dry_run_cannot_replay_raw_fallback_makes_no_provider_calls(loop) -> None:
+    key = "cli:test"
+    session = loop.sessions.get_or_create(key)
+    session.add_message("user", "first question")
+    session.add_message("assistant", "x" * 4000)
+    loop.sessions.save(session)
+
+    # A window that fits the answer but not both messages, so the full-prefix
+    # replay cannot be reassembled and the archiver raw-dumps early.
+    small_window = replace(loop.llm_runtime(), context_window_tokens=2000)
+    preview = await loop.consolidator.compact_idle_session_dry_run(
+        key, runtime=small_window, replay_runtime=small_window,
+    )
+    report = _format_compact_dry_run(preview)
+
+    assert preview.outcome == "raw_fallback"
+    assert preview.provider_calls == 0
+    assert preview.summary is not None
+    assert "- Outcome: raw fallback checkpoint — the summarizer could not be asked" in report
+    assert "- Full unarchived prefix: 2 message(s) replaced by one raw-dump checkpoint" in report
+    assert "No summarizer call was made:" in report
+    loop.provider.chat_stream_with_retry.assert_not_awaited()
+    reloaded = loop.sessions.get_or_create(key)
+    assert reloaded.messages == session.messages
+    assert reloaded.last_archived == 0
+    assert "_last_summary" not in reloaded.metadata
+    assert loop.consolidator.store.read_unprocessed_history(0) == []
+
+
+def test_compact_dry_run_reports_next_turn_headroom_only_for_a_reserve() -> None:
+    preview = CompactionPreview(
+        outcome="summarized", unarchived_count=6, archived_count=2, retained_count=4,
+        achieved_headroom_tokens=700, target_headroom_tokens=512,
+    )
+    assert (
+        "- Next-turn input headroom (planner estimate): ~700 of 512 target tokens (met)"
+        in _format_compact_dry_run(preview)
+    )
+    preview.achieved_headroom_tokens = preview.target_headroom_tokens = None
+    assert "Next-turn input headroom" not in _format_compact_dry_run(preview)
+
+
+async def test_compact_dry_run_floor_skip_makes_no_provider_call(loop) -> None:
+    key = "cli:test"
+    session = loop.sessions.get_or_create(key)
+    session.add_message("user", "old question")
+    loop.sessions.save(session)
+    loop.compactor_min_verbatim_tail_tokens = 90_000
+
+    reply = await loop._process_message(
+        InboundMessage(channel="cli", sender_id="user", chat_id="test",
+                       content="/compact --dry-run"),
+        runtime=loop.llm_runtime(),
+    )
+
+    assert reply is not None
+    # A single short message sits at or below the floor: a no-op by design,
+    # not a budget rejection.
+    assert "- Outcome: skipped — est. " in reply.content
+    assert "at or below the configured 90000-token verbatim-tail floor; nothing to archive" in reply.content
+    assert "- Model that would summarize: `test-model`" in reply.content
+    assert "No summarizer call was made:" in reply.content
+    loop.provider.chat_stream_with_retry.assert_not_awaited()
+    reloaded = loop.sessions.get_or_create(key)
+    assert [m for m in reloaded.messages if not m.get("_command")] == session.messages
+    # A dry run must not arm the idle-scan skip marker.
+    assert "_min_tail_skip" not in reloaded.metadata
+
+
+async def test_compact_dry_run_no_history_makes_no_provider_call(loop) -> None:
+    reply = await loop._process_message(
+        InboundMessage(channel="cli", sender_id="user", chat_id="empty",
+                       content="/compact --dry-run"),
+        runtime=loop.llm_runtime(),
+    )
+    assert reply is not None
+    assert "- Outcome: no history to compact." in reply.content
+    assert "No summarizer call was made:" in reply.content
+    loop.provider.chat_stream_with_retry.assert_not_awaited()
+    assert loop.bus.outbound_size == 0
+
+
+@pytest.mark.parametrize(
+    "content", ["/compact --bogus", "/compact now extra", "/compact --dry-run extra"],
+)
+async def test_compact_unknown_argument_does_not_compact(loop, content) -> None:
+    key = "cli:test"
+    session = loop.sessions.get_or_create(key)
+    session.add_message("user", "question")
+    loop.sessions.save(session)
+
+    reply = await loop._process_message(
+        InboundMessage(channel="cli", sender_id="user", chat_id="test", content=content),
+        runtime=loop.llm_runtime(),
+    )
+
+    assert reply is not None
+    assert reply.content.startswith("Usage: /compact [--dry-run]")
+    loop.provider.chat_stream_with_retry.assert_not_awaited()
+    reloaded = loop.sessions.get_or_create(key)
+    assert [m for m in reloaded.messages if not m.get("_command")] == session.messages
+    assert reloaded.last_archived == 0
+
+
+async def test_compact_dry_run_reports_raw_fallback_without_writing(loop) -> None:
+    key = "cli:test"
+    session = loop.sessions.get_or_create(key)
+    session.add_message("user", "question")
+    session.add_message("assistant", "answer")
+    loop.sessions.save(session)
+    loop.provider.estimate_prompt_tokens.return_value = (100, "test")
+    loop.provider.chat_stream_with_retry.return_value = LLMResponse(
+        content="unusable", finish_reason="error",
+    )
+
+    reply = await loop._process_message(
+        InboundMessage(channel="cli", sender_id="user", chat_id="test",
+                       content="/compact --dry-run"),
+        runtime=loop.llm_runtime(),
+    )
+
+    assert reply is not None
+    assert "- Outcome: raw fallback checkpoint — the summarizer call produced no usable output" in reply.content
+    assert "(usage not reported by the provider)" in reply.content
+    loop.provider.chat_stream_with_retry.assert_awaited_once()
+    reloaded = loop.sessions.get_or_create(key)
+    assert [m for m in reloaded.messages if not m.get("_command")] == session.messages
+    assert reloaded.last_archived == 0
+    assert "_last_summary" not in reloaded.metadata
+    assert loop.consolidator.store.read_unprocessed_history(0) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content", ["/compact --dry-run", "/COMPACT@nanobot --DRY-RUN"],
+)
+async def test_compact_dry_run_is_session_serialized(loop, content) -> None:
+    key = "websocket:test"
+    msg = InboundMessage(
+        channel="websocket", sender_id="u", chat_id="test", content=content,
+    )
+    lock = loop._get_session_lock(key)
+    async with lock:
+        await loop._dispatch_command_inline(msg, msg.content, loop.commands.dispatch)
+        tasks = list(loop._active_tasks[key])
+        assert len(tasks) == 1
+        await asyncio.sleep(0)
+        assert not tasks[0].done()
+        assert loop.bus.outbound_size == 0
+        session = loop.sessions.get_or_create(key)
+        session.add_message("user", "active turn question")
+        session.add_message("assistant", "active turn answer")
+        loop.sessions.save(session)
+
+    await asyncio.wait_for(asyncio.gather(*tasks), timeout=5)
+    # The dry run ran behind the turn's activity and applied nothing.
+    assert loop.bus.outbound_size == 1
+    assert "dry run" in loop.bus.outbound.get_nowait().content
+    assert loop.sessions.get_or_create(key).last_archived == 0
+    loop.provider.chat_stream_with_retry.assert_awaited_once()

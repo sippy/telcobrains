@@ -194,7 +194,8 @@ async def test_runner_summarizes_history_and_preserves_current_input(monkeypatch
             {"role": "user", "content": "old question"},
             {"role": "assistant", "content": old_answer},
         ],
-        "existing checkpoint",
+        None,
+        None,
     )
     assert requests[0][0] == [
         {"role": "system", "content": "fresh checkpoint"},
@@ -239,6 +240,7 @@ async def test_runner_rejects_oversized_delta_without_summarizable_history(monke
 
     consolidate.assert_awaited_once_with(
         [{"role": "system", "content": "system"}],
+        None,
         None,
     )
     provider.chat_stream_with_retry.assert_not_awaited()
@@ -482,6 +484,7 @@ async def test_runner_keeps_current_tool_exchange_outside_summary(monkeypatch):
             {"role": "user", "content": "inspect the project"},
         ],
         None,
+        None,
     )
     assert [message["role"] for message in requests[1]] == [
         "system", "user", "assistant", "tool",
@@ -551,7 +554,7 @@ async def test_repeated_pressure_advances_summary_boundary(monkeypatch):
 
     assert consolidate.await_count == 2
     assert consolidate.await_args_list[0].args[1] is None
-    assert consolidate.await_args_list[1].args[1] == "checkpoint-1"
+    assert consolidate.await_args_list[1].args[1] is None
     second_prefix = consolidate.await_args_list[1].args[0]
     assert second_prefix[0]["content"] == "checkpoint-1"
     assert any(message.get("content") == "result-1" for message in second_prefix)
