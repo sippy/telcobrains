@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { ThreadShell } from "@/components/thread/ThreadShell";
+import { SecretApprovalPopup } from "@/components/SecretApprovalPopup";
+import { SecretApprovalsNotice } from "@/components/SecretApprovalsNotice";
 import { settings } from "@/dev/gallery/settings";
 import { NanobotClient } from "@/lib/nanobot-client";
 import { ThreadMessageCache } from "@/lib/thread-message-cache";
@@ -37,6 +39,10 @@ export function AnswerOrderFixture() {
         <button onClick={() => setRevision((value) => value + 1)}>Rebuild subscription</button>
       </nav>
       <ThreadShell
+        composerNotice={<>
+          <SecretApprovalPopup key={chatId} client={client} chatId={chatId} />
+          <SecretApprovalsNotice key={`${chatId}-approvals`} client={client} chatId={chatId} />
+        </>}
         session={{ key: `websocket:${chatId}`, channel: "websocket", chatId, createdAt: null, updatedAt: null, preview: "" }}
         title={chatId} onToggleSidebar={() => {}} onTurnEnd={onTurnEnd}
         settingsSnapshot={fixtureSettings} messageCache={cache}

@@ -1,4 +1,30 @@
 {
+  "secretApproval": {
+    "result": "Résultat de la demande d’accès au secret",
+    "title": "Autoriser l’accès à ce secret ?",
+    "deadline": "Expiration de la demande :",
+    "duration": "Durée de l’accès",
+    "once": "Une utilisation",
+    "session": "Cette session",
+    "timed": "15 minutes",
+    "deny": "Refuser",
+    "approve": "Approuver",
+    "failed": "La décision n’a pas pu être confirmée. Vérifiez la conversation avant de réessayer."
+  },
+  "secretApprovals": {
+    "title": "Approuvations actives des secrets",
+    "revoke": "Révoquer",
+    "scope": {
+      "once": "Une utilisation",
+      "session": "Cette session",
+      "timed": "Limitée"
+    },
+    "expiresIn": "expire dans {{seconds}}s",
+    "revoked": "Révoqué",
+    "unconfirmed": "Aucune confirmation reçue de la passerelle. L’approbation peut toujours être active.",
+    "result": "Révoqué.",
+    "failed": "La révocation n'a pas pu être confirmée. Vérifiez la conversation avant de réessayer."
+  },
   "updates": {
     "guide": {
       "entry": "Mettre à jour via {{method}}",

@@ -536,6 +536,12 @@ def maybe_persist_tool_result(
     if workspace is None or max_chars <= 0 or len(content) <= max_chars:
         return content
 
+    # The offloaded file (and its inline preview) is a durable artifact: redact
+    # any tracked secret value or lease key before it is written to disk.
+    from nanobot.secrets.scrub import scrub_durable
+
+    content = scrub_durable(content)
+
     root = ensure_dir(workspace / _TOOL_RESULTS_DIR)
     bucket = ensure_dir(root / safe_filename(session_key or "default"))
     try:

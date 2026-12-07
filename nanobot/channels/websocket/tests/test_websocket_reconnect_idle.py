@@ -24,6 +24,9 @@ class _RecordingTransport:
     def webui_recipients(self, audience: object) -> tuple[ServerConnection, ...]:
         return (self.connection,)
 
+    async def webui_send_private_chat(self, chat_id: str, raw: str, *, label: str) -> None:
+        raise AssertionError("hydration must not replay private approval requests")
+
     async def webui_send_raw(
         self, connection: ServerConnection, raw: str, *, label: str = "",
     ) -> None:

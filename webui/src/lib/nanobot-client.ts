@@ -84,6 +84,56 @@ function summarizeInboundWsPayload(ev: InboundEvent): unknown {
 
 type Unsubscribe = () => void;
 type EventHandler = (ev: InboundEvent) => void;
+export interface SecretApprovalRequest {
+  type: "secret_approval_requested";
+  chat_id: string;
+  request_id: string;
+  name: string;
+  purpose: string;
+  expires_at: number; // Unix seconds
+}
+
+function isSecretApproval(frame: Partial<SecretApprovalRequest>): frame is SecretApprovalRequest {
+  return frame.type === "secret_approval_requested"
+    && typeof frame.chat_id === "string" && !!frame.chat_id
+    && typeof frame.request_id === "string" && /^[a-zA-Z0-9_-]+$/.test(frame.request_id)
+    && typeof frame.name === "string" && !!frame.name && typeof frame.purpose === "string"
+    && typeof frame.expires_at === "number" && Number.isFinite(new Date(frame.expires_at * 1000).getTime())
+    && frame.expires_at * 1000 > Date.now();
+}
+
+export interface SecretApprovalListing {
+  name: string;
+  scope: "once" | "session" | "ttl";
+  /** Absolute Unix-seconds deadline of a timed grant; null for non-timed scopes. */
+  expires_at: number | null;
+}
+
+export interface SecretApprovalsListed {
+  type: "secret_approvals_listed";
+  chat_id: string;
+  approvals: SecretApprovalListing[];
+}
+
+function isSecretApprovalListing(entry: Partial<SecretApprovalListing>): entry is SecretApprovalListing {
+  return typeof entry?.name === "string"
+    // Same identifier rule as the gateway's secret store names.
+    && /^[A-Za-z0-9._-]{1,128}$/.test(entry.name)
+    && (entry.scope === "once" || entry.scope === "session" || entry.scope === "ttl")
+    && (entry.expires_at === null
+      || (typeof entry.expires_at === "number"
+        && Number.isFinite(entry.expires_at) && entry.expires_at >= 0));
+}
+
+function isSecretApprovalsListed(frame: Partial<SecretApprovalsListed>): frame is SecretApprovalsListed {
+  // An empty approvals array is valid: it is the authoritative signal that
+  // the chat's session no longer has active approvals.
+  return frame.type === "secret_approvals_listed"
+    && typeof frame.chat_id === "string" && !!frame.chat_id
+    && Array.isArray(frame.approvals)
+    && frame.approvals.every(isSecretApprovalListing);
+}
+
 export interface TaskNotice {
   event: Extract<InboundEvent, { event: "turn_end" | "recovery_state" }>;
   temporary: boolean;
@@ -258,6 +308,9 @@ export class NanobotClient {
   private runStatusHandlers = new Set<RunStatusHandler>();
   private runCompletionHandlers = new Set<RunCompletionHandler>();
   private errorHandlers = new Set<ErrorHandler>();
+  private approvalHandlers = new Set<(request: SecretApprovalRequest) => void>();
+  private approvalsListedHandlers = new Set<(listing: SecretApprovalsListed) => void>();
+  private seenApprovals = new Map<string, number>();
   private taskNoticeHandlers = new Set<(notice: TaskNotice) => void>();
   private pairingChangeHandlers = new Set<PairingChangeHandler>();
   private readyHandlers = new Set<() => void>();
@@ -276,7 +329,7 @@ export class NanobotClient {
   private goalStateByChatId = new Map<string, GoalStateWsPayload>();
   private pendingChatRequest: PendingChatRequest | null = null;
   private pendingTranscriptions = new Map<string, PendingRequest<string>>();
-  private pendingSystemCommands = new Map<string, PendingRequest<void>>();
+  private pendingSystemCommands = new Map<string, PendingRequest<string> & { chatId: string; requireReply: boolean }>();
   private pendingWebUIRequests = new Map<string, PendingWebUIRequest>();
   private sendQueue: Outbound[] = [];
   private reconnectAttempts = 0;
@@ -373,6 +426,17 @@ export class NanobotClient {
   }
 
   /** Live lifecycle events, independent of mounted chats. Never replays history. */
+  onSecretApproval(handler: (request: SecretApprovalRequest) => void): Unsubscribe {
+    this.approvalHandlers.add(handler);
+    return () => { this.approvalHandlers.delete(handler); };
+  }
+
+  /** Live ``/secret list`` approval notices, newest frame wins. Never replays history. */
+  onSecretApprovalsListed(handler: (listing: SecretApprovalsListed) => void): Unsubscribe {
+    this.approvalsListedHandlers.add(handler);
+    return () => { this.approvalsListedHandlers.delete(handler); };
+  }
+
   onTaskNotice(handler: (notice: TaskNotice) => void): Unsubscribe {
     this.taskNoticeHandlers.add(handler);
     return () => { this.taskNoticeHandlers.delete(handler); };
@@ -899,15 +963,36 @@ export class NanobotClient {
     return true;
   }
 
-  sendSystemCommand(chatId: string, command: string, timeoutMs = 5_000): Promise<void> {
+  sendSecretDecision(request: SecretApprovalRequest, scope: "deny" | "once" | "session" | "900"): Promise<string> {
+    // A decision is live-only: never queue it for delivery on reconnect.
+    if (this.socket?.readyState !== WS_OPEN || request.expires_at * 1000 <= Date.now()) {
+      return Promise.reject(new Error("Secret decision was not sent"));
+    }
+    const args = scope === "deny" ? `deny ${request.request_id}` : `approve ${request.request_id} ${scope}`;
+    return this.requestSystemCommand(request.chat_id, `/secret ${args}`, 5_000, true);
+  }
+
+  /** Session-scoped revocation from the /secret list notice; live-only, never queued for reconnect. */
+  sendSecretRevoke(chatId: string, name: string): Promise<string> {
+    if (this.socket?.readyState !== WS_OPEN) {
+      return Promise.reject(new Error("Secret revocation was not sent"));
+    }
+    return this.requestSystemCommand(chatId, `/secret revoke ${name}`, 5_000, true);
+  }
+
+  async sendSystemCommand(chatId: string, command: string, timeoutMs = 5_000): Promise<void> {
+    await this.requestSystemCommand(chatId, command, timeoutMs, false);
+  }
+
+  private requestSystemCommand(chatId: string, command: string, timeoutMs: number, requireReply: boolean): Promise<string> {
     const normalized = command.trim();
     const turnId = `${SYSTEM_COMMAND_TURN_PREFIX}${crypto.randomUUID()}`;
-    return new Promise<void>((resolve, reject) => {
+    return new Promise<string>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingSystemCommands.delete(turnId);
         reject(new Error("system command timed out"));
       }, timeoutMs);
-      this.pendingSystemCommands.set(turnId, { resolve, reject, timer });
+      this.pendingSystemCommands.set(turnId, { resolve, reject, timer, chatId, requireReply });
       this.sendMessage(chatId, normalized, undefined, { turnId });
     });
   }
@@ -948,10 +1033,9 @@ export class NanobotClient {
   }
 
   private handleMessage(ev: MessageEvent): void {
-    let parsed: InboundEvent;
+    let frame: unknown;
     try {
-      parsed = JSON.parse(typeof ev.data === "string" ? ev.data : "") as InboundEvent;
-      if (decodeNotification(parsed) === null) return;
+      frame = JSON.parse(typeof ev.data === "string" ? ev.data : "");
     } catch {
       if (wsInboundDebugEnabled()) {
         const raw = typeof ev.data === "string" ? ev.data : String(ev.data);
@@ -962,6 +1046,34 @@ export class NanobotClient {
       }
       return;
     }
+
+    if (!frame || typeof frame !== "object") return;
+    // This control frame uses `type`, not the transcript `event` discriminator.
+    // Never retain it for transcript replay or log the name/purpose.
+    if ("type" in frame && frame.type === "secret_approval_requested") {
+      const request = frame as Partial<SecretApprovalRequest>;
+      if (!isSecretApproval(request)) return;
+      const now = Date.now();
+      for (const [key, expires] of this.seenApprovals) {
+        if (expires <= now) this.seenApprovals.delete(key);
+      }
+      const key = JSON.stringify([request.chat_id, request.request_id]);
+      if (!this.seenApprovals.has(key)) {
+        this.seenApprovals.set(key, request.expires_at * 1000);
+        for (const handler of this.approvalHandlers) handler(request);
+      }
+      return;
+    }
+    // The /secret list control frame shares the approval frame's `type` shape:
+    // live-only, never retained for transcript replay.
+    if ("type" in frame && frame.type === "secret_approvals_listed") {
+      const listing = frame as Partial<SecretApprovalsListed>;
+      if (!isSecretApprovalsListed(listing)) return;
+      for (const handler of this.approvalsListedHandlers) handler(listing);
+      return;
+    }
+    if (decodeNotification(frame) === null) return;
+    let parsed = frame as InboundEvent;
 
     if (wsInboundDebugEnabled()) {
       console.log("[nanobot ws inbound]", summarizeInboundWsPayload(parsed));
@@ -1037,13 +1149,19 @@ export class NanobotClient {
       return;
     }
     if (isSystemCommandTurnId(turnId)) {
+      const pending = this.pendingSystemCommands.get(turnId);
+      if (!pending) return;
+      if (pending.requireReply) {
+        if (correlatedChatId !== undefined && correlatedChatId !== pending.chatId) return;
+        if (parsed.event === "message" && (parsed.chat_id !== pending.chatId || typeof parsed.text !== "string")) return;
+      }
       if (parsed.event === "error") {
         this.rejectSystemCommand(
           turnId,
           [parsed.detail, parsed.reason].filter(Boolean).join(":") || "server error",
         );
-      } else if (parsed.event === "message" || parsed.event === "turn_end") {
-        this.resolveSystemCommand(turnId);
+      } else if (parsed.event === "message" || (!pending.requireReply && parsed.event === "turn_end")) {
+        this.resolveSystemCommand(turnId, parsed.event === "message" ? parsed.text : "");
       }
       return;
     }
@@ -1296,12 +1414,12 @@ export class NanobotClient {
     }
   }
 
-  private resolveSystemCommand(turnId: string): void {
+  private resolveSystemCommand(turnId: string, reply: string): void {
     const pending = this.pendingSystemCommands.get(turnId);
     if (!pending) return;
     clearTimeout(pending.timer);
     this.pendingSystemCommands.delete(turnId);
-    pending.resolve();
+    pending.resolve(reply);
   }
 
   private rejectSystemCommand(turnId: string, detail: string): void {

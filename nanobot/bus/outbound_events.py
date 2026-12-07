@@ -94,6 +94,35 @@ class GoalStateSyncEvent(AgentEvent):
 
 
 @dataclass(frozen=True)
+class SecretApprovalRequestedEvent(AgentEvent):
+    request_id: str
+    name: str
+    purpose: str
+    expires_at: float
+
+
+@dataclass(frozen=True)
+class SecretApprovalEntry:
+    """One active secret approval as listed by the caller's own session.
+
+    ``expires_at`` is the absolute Unix-seconds deadline of a timed grant
+    (null for non-timed scopes) so receivers can display an accurate
+    countdown and drop the entry when it expires.
+    """
+
+    name: str
+    scope: str
+    expires_at: float | None = None
+
+
+@dataclass(frozen=True)
+class SecretApprovalsListedEvent(AgentEvent):
+    """The active approvals of the session that ran ``/secret list``."""
+
+    approvals: tuple[SecretApprovalEntry, ...]
+
+
+@dataclass(frozen=True)
 class SessionUpdatedEvent(AgentEvent):
     scope: str | None = None
 

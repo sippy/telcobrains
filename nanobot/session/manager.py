@@ -197,6 +197,11 @@ class Session:
         the original boundary (``Session.continuation_marker_insert_index``),
         replaying a persisted tombstone instead of inserting a second one.
         """
+        # The summary is LLM-generated from the turn context, which may include a
+        # lease key: redact tracked values before it becomes durable.
+        from nanobot.secrets.scrub import scrub_durable
+
+        summary = scrub_durable(summary)
         boundary = len(self.messages) if insert_at is None else insert_at
         self.messages.insert(boundary, {
             "role": "user",

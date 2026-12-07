@@ -1,4 +1,30 @@
 {
+  "secretApproval": {
+    "result": "Resultado da solicitação de acesso ao segredo",
+    "title": "Permitir acesso a este segredo?",
+    "deadline": "A solicitação expira em:",
+    "duration": "Duração do acesso",
+    "once": "Um uso",
+    "session": "Esta sessão",
+    "timed": "15 minutos",
+    "deny": "Negar",
+    "approve": "Aprovar",
+    "failed": "Não foi possível confirmar a decisão. Verifique a conversa antes de tentar novamente."
+  },
+  "secretApprovals": {
+    "title": "Aprovações ativas de segredos",
+    "revoke": "Revogar",
+    "scope": {
+      "once": "Um uso",
+      "session": "Esta sessão",
+      "timed": "Com duração"
+    },
+    "expiresIn": "expira em {{seconds}}s",
+    "revoked": "Revogado",
+    "unconfirmed": "Nenhuma confirmação recebida do gateway. A aprovação pode ainda estar ativa.",
+    "result": "Revogado.",
+    "failed": "Não foi possível confirmar a revogação. Verifique a conversa antes de tentar novamente."
+  },
   "updates": {
     "guide": {
       "entry": "Atualizar via {{method}}",

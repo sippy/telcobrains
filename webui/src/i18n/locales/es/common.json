@@ -1,4 +1,30 @@
 {
+  "secretApproval": {
+    "result": "Resultado de la solicitud de secreto",
+    "title": "¿Permitir el acceso a este secreto?",
+    "deadline": "La solicitud caduca:",
+    "duration": "Permitir el acceso durante",
+    "once": "Un uso",
+    "session": "Esta sesión",
+    "timed": "15 minutos",
+    "deny": "Denegar",
+    "approve": "Aprobar",
+    "failed": "No se pudo confirmar la decisión. Revisa el chat antes de volver a intentarlo."
+  },
+  "secretApprovals": {
+    "title": "Aprobaciones activas de secretos",
+    "revoke": "Revocar",
+    "scope": {
+      "once": "Un uso",
+      "session": "Esta sesión",
+      "timed": "Con duración"
+    },
+    "expiresIn": "caduca en {{seconds}}s",
+    "revoked": "Revocado",
+    "unconfirmed": "No se recibió confirmación de la pasarela. La aprobación puede seguir activa.",
+    "result": "Revocado.",
+    "failed": "No se pudo confirmar la revocación. Revisa el chat antes de volver a intentarlo."
+  },
   "updates": {
     "guide": {
       "entry": "Actualizar mediante {{method}}",

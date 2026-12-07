@@ -14,7 +14,11 @@ from loguru import logger
 from nanobot import __version__
 from nanobot.agent.memory import CompactionPreview
 from nanobot.bus.events import InboundMessage, OutboundMessage
-from nanobot.bus.outbound_events import SideChannelReplyEvent
+from nanobot.bus.outbound_events import (
+    SecretApprovalEntry,
+    SecretApprovalsListedEvent,
+    SideChannelReplyEvent,
+)
 from nanobot.command.router import CommandContext, CommandRouter
 from nanobot.command.spec import BuiltinCommandSpec
 from nanobot.command.spec import CommandLifecycle as CommandLifecycle
@@ -29,6 +33,7 @@ from nanobot.utils.workspace_prompts import initialize_workspace_prompt
 
 if TYPE_CHECKING:
     from nanobot.agent.loop import AgentLoop
+    from nanobot.secrets.continuation import ApprovedSecretContinuation
     from nanobot.session.manager import Session
     from nanobot.utils.gitstore import CommitInfo
 
@@ -140,6 +145,14 @@ CORE_COMMAND_SPECS: tuple[BuiltinCommandSpec, ...] = (
         "List, approve, deny or revoke pairing requests.",
         "shield",
         "[list|approve <code>|deny <code>|revoke <user_id>]",
+        accepts_args=True,
+    ),
+    BuiltinCommandSpec(
+        "/secret",
+        "Manage secret access",
+        "Approve, deny or revoke secret lease approvals (WebUI user only).",
+        "key",
+        "[approve <id>|deny <id>|revoke <name>|list [--json]|secrets [--json]]",
         accepts_args=True,
     ),
 )
@@ -942,6 +955,42 @@ async def cmd_pairing(ctx: CommandContext) -> OutboundMessage:
     return _side_channel_reply(ctx.msg, reply, **{PAIRING_COMMAND_META_KEY: True})
 
 
+async def cmd_secret(ctx: CommandContext) -> OutboundMessage:
+    """Approve, deny or revoke secret lease access.
+
+    WebUI-only and gateway-handled: an agent- or system-originated message is
+    refused here, and the command itself only acts for a message that arrived
+    through the authenticated WebUI message route, bound to the caller's own
+    WebUI chat and session (see
+    ``nanobot.secrets.command`` / ``nanobot.secrets.authorization``).
+    """
+    from nanobot.secrets.command import handle_secret_command
+
+    # Approval must only happen on a user turn; an agent- or system-originated
+    # message can never grant secret access.
+    if not ctx.is_user_turn:
+        return _side_channel_reply(
+            ctx.msg,
+            "Secret approvals can only be made by a user `/secret` command.",
+            render_as="text",
+        )
+    continuations: list[ApprovedSecretContinuation] = []
+    listings: list[tuple[SecretApprovalEntry, ...]] = []
+    reply = handle_secret_command(
+        ctx, on_approved=continuations.append, on_listed=listings.append,
+    )
+    for continuation in continuations:
+        await ctx.loop.enqueue_secret_continuation(ctx.msg.chat_id, continuation)
+    # handle_secret_command only lists for an authenticated WebUI user turn, so
+    # a non-empty listing can never originate from an agent or tool turn.
+    for approvals in listings:
+        await ctx.loop.bus.publish_event(
+            SecretApprovalsListedEvent(approvals=approvals),
+            channel="websocket", chat_id=ctx.msg.chat_id,
+        )
+    return _side_channel_reply(ctx.msg, reply, render_as="text")
+
+
 async def cmd_skill(ctx: CommandContext) -> OutboundMessage:
     """List all enabled skills (name and description only)."""
     loop = ctx.loop
@@ -1052,5 +1101,7 @@ def register_core_commands(router: CommandRouter) -> None:
     router.exact("/help", cmd_help)
     router.exact("/pairing", cmd_pairing)
     router.prefix("/pairing ", cmd_pairing)
+    router.exact("/secret", cmd_secret)
+    router.prefix("/secret ", cmd_secret)
     router.exact(USER_SHELL_COMMAND, cmd_user_shell)
     router.prefix(f"{USER_SHELL_COMMAND} ", cmd_user_shell)

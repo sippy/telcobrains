@@ -1,4 +1,30 @@
 {
+  "secretApproval": {
+    "result": "시크릿 접근 요청 결과",
+    "title": "이 시크릿에 대한 접근을 허용할까요?",
+    "deadline": "요청 만료:",
+    "duration": "허용 기간",
+    "once": "한 번만",
+    "session": "이 세션 동안",
+    "timed": "15분",
+    "deny": "거부",
+    "approve": "승인",
+    "failed": "결정을 확인할 수 없습니다. 다시 시도하기 전에 채팅을 확인하세요."
+  },
+  "secretApprovals": {
+    "title": "활성 시크릿 승인",
+    "revoke": "취소",
+    "scope": {
+      "once": "한 번만",
+      "session": "이 세션 동안",
+      "timed": "기간 한정"
+    },
+    "expiresIn": "{{seconds}}초 후 만료",
+    "revoked": "취소됨",
+    "unconfirmed": "게이트웨이에서 확인 응답을 받지 못했습니다. 승인이 여전히 유효할 수 있습니다.",
+    "result": "취소되었습니다.",
+    "failed": "취소를 확인할 수 없습니다. 다시 시도하기 전에 채팅을 확인하세요."
+  },
   "updates": {
     "guide": {
       "entry": "{{method}}로 업데이트",

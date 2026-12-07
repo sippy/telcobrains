@@ -64,6 +64,27 @@ class _ChatWirePayload(TypedDict):
     turn_id: NotRequired[str]
 
 
+class SecretApprovalWirePayload(TypedDict):
+    type: Literal["secret_approval_requested"]
+    chat_id: str
+    request_id: str
+    name: str
+    purpose: str
+    expires_at: float
+
+
+class SecretApprovalListingWirePayload(TypedDict):
+    name: str
+    scope: str
+    expires_at: float | None
+
+
+class SecretApprovalsWirePayload(TypedDict):
+    type: Literal["secret_approvals_listed"]
+    chat_id: str
+    approvals: list[SecretApprovalListingWirePayload]
+
+
 class RecoveryStateWirePayload(_ChatWirePayload):
     event: Literal["recovery_state"]
     status: str

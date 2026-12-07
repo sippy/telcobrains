@@ -205,6 +205,7 @@ type FilePreviewAvailabilityCacheEntry = {
 const EMPTY_TITLE_OVERRIDES: Record<string, string> = {};
 
 interface ThreadShellProps {
+  composerNotice?: ReactNode;
   session: ChatSummary | null;
   sessions?: ChatSummary[];
   titleOverrides?: Record<string, string>;
@@ -350,6 +351,7 @@ function useInstalledSettingItems<Payload, Item>({
 }
 
 export function ThreadShell({
+  composerNotice,
   session,
   sessions = [],
   titleOverrides = EMPTY_TITLE_OVERRIDES,
@@ -1236,6 +1238,7 @@ export function ThreadShell({
           onOpenSettings={onOpenModelSettings}
         />
       ) : null}
+      {composerNotice}
       {sandboxNotice.issue && onOpenSandboxSettings && !streamError && !recoveryState ? (
         <SandboxNotice issue={sandboxNotice.issue} onDismiss={sandboxNotice.dismiss}
           backend={settingsSnapshot?.advanced.exec_sandbox_status?.supported_backend}

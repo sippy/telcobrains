@@ -408,6 +408,12 @@ class WebSocketChannel(BaseChannel):
     ) -> None:
         await self._send_event(connection, event, **fields)
 
+    async def webui_send_private_chat(self, chat_id: str, raw: str, *, label: str) -> None:
+        for connection in self.webui_subscribers(chat_id):
+            # Each enqueue may yield, so check current membership, not just the snapshot.
+            if connection in self._webui_connections and chat_id in self._conn_chats.get(connection, ()):
+                await self._safe_send_to(connection, raw, label=label)
+
     async def webui_send_raw(
         self,
         connection: ServerConnection,

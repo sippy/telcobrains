@@ -13,6 +13,8 @@ import { ArrowRight, CircleHelp, Eye, EyeOff, Loader2 } from "lucide-react";
 import { ThemeToggleIcon } from "@/components/icons/ThemeToggleIcon";
 import { Trans, useTranslation } from "react-i18next";
 import { ChannelPairing } from "@/components/pairing/ChannelPairing";
+import { SecretApprovalPopup } from "@/components/SecretApprovalPopup";
+import { SecretApprovalsNotice } from "@/components/SecretApprovalsNotice";
 import { StarPrompt } from "@/components/StarPrompt";
 import { Sidebar } from "@/components/Sidebar";
 import { RemoteInstances } from "@/components/remote/RemoteInstances";
@@ -2168,6 +2170,13 @@ function Shell({
     defaultWorkspacePath: workspaces?.default_scope.project_path ?? null,
   };
   const hostSidebarFlowWidth = hostSidebarOpen ? sidebarWidth : SIDEBAR_RAIL_WIDTH;
+  const secretApprovalNotice = localActive && !managingConnections && !sessionSearchOpen
+    && view === "chat" && activePaneSession?.channel === "websocket" && activeChatId
+    ? <>
+        <SecretApprovalPopup key={activeChatId} client={client} chatId={activeChatId} />
+        <SecretApprovalsNotice key={`${activeChatId}-approvals`} client={client} chatId={activeChatId} />
+      </>
+    : null;
 
   useEffect(() => {
     document.documentElement.classList.toggle("native-host", showHostChrome);
@@ -2357,6 +2366,7 @@ function Shell({
                       if (!paneChromeEnabled) {
                         return (
                           <ThreadShell
+                            composerNotice={secretApprovalNotice}
                             session={activeSession}
                             sessions={topicSessions}
                             titleOverrides={sidebarState.title_overrides}
@@ -2409,6 +2419,7 @@ function Shell({
                       const paneRunning = runningChatIds.has(paneSession.chatId);
                       return (
                         <ThreadShell
+                          composerNotice={context.active && paneSession.chatId === activeChatId ? secretApprovalNotice : null}
                           session={paneSession}
                           sessions={topicSessions}
                           titleOverrides={sidebarState.title_overrides}

@@ -97,14 +97,17 @@ class TestBuildEnvWindows:
         assert set(env) == self._EXPECTED_KEYS
 
     def test_secrets_excluded(self, monkeypatch):
-        monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
-        monkeypatch.setenv("NANOBOT_TOKEN", "tok-secret")
+        credentials = {
+            "OPENAI_API_KEY": "fixture-openai-key-6c4f21a9",
+            "NANOBOT_TOKEN": "fixture-nanobot-token-d873e5b2",
+        }
+        for name, value in credentials.items():
+            monkeypatch.setenv(name, value)
         with patch("nanobot.agent.tools.shell._IS_WINDOWS", True):
             env = ExecTool()._build_env()
-        assert "OPENAI_API_KEY" not in env
-        assert "NANOBOT_TOKEN" not in env
-        for v in env.values():
-            assert "secret" not in v.lower()
+        for name, value in credentials.items():
+            assert name not in env
+            assert all(value not in forwarded for forwarded in env.values())
 
     def test_path_has_sensible_default(self):
         with (

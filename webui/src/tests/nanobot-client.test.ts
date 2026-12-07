@@ -2614,6 +2614,12 @@ describe("NanobotClient", () => {
       text: "normal reply",
       turn_id: "normal-turn",
     }));
+    const ended = client.sendSystemCommand("chat-x", "/model fast", 1_000);
+    const endFrame = JSON.parse(lastSocket().sent.at(-1) as string);
+    lastSocket().fakeMessage({ event: "turn_end", chat_id: "chat-x", turn_id: endFrame.turn_id });
+    await expect(ended).resolves.toBeUndefined();
+    expect(chatHandler).toHaveBeenCalledTimes(1);
+
     const interrupted = client.sendSystemCommand("chat-x", "/model fast", 1_000);
     lastSocket().close();
     await expect(interrupted).rejects.toThrow("socket closed");

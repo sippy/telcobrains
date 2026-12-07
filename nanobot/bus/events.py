@@ -6,6 +6,7 @@ from nanobot.bus.delivery import DeliveryRequest
 
 if TYPE_CHECKING:
     from nanobot.events import AgentEvent
+    from nanobot.secrets.continuation import ApprovedSecretContinuation
 
 # Optional ``OutboundMessage.metadata`` key for structured, channel-agnostic UI
 # payloads. Value is JSON-serializable with at least ``kind``; rich clients may
@@ -23,6 +24,30 @@ RUNTIME_CONTROL_SESSION_DISCARD = "session_discard"
 INBOUND_META_TURN_ID = "webui_turn_id"
 INBOUND_META_LOCAL_MEDIA = "local_media_paths"
 
+# Minted only by the gateway WebUI message route for a message arriving on a
+# connection authenticated through the WebUI handshake (WebUI-audience
+# bootstrap token or trusted proxy, ``endpoint.webui_connections``). The value
+# is a :class:`WebUITrusted` capability bound to the admitted chat. Consumers
+# such as the /secret command authorization accept only that typed capability
+# (no generic channel-admission marker, allowlist, raw metadata or envelope
+# alone, and no ordinary JSON-shaped dict).
+INBOUND_META_WEBUI_TRUSTED = "_webui_trusted"
+
+
+@dataclass(frozen=True)
+class WebUITrusted:
+    """Gateway-internal capability proving authenticated WebUI ingress.
+
+    Minted in-process by the WebUI message route *after* the authenticated
+    handshake, bound to the exact admitted chat. It is deliberately a typed
+    object, not a JSON-shaped dict: a raw or programmatic bus event can only
+    carry JSON-shaped metadata, and any value that survives a JSON round-trip
+    (recovery replay, persistence) degrades to a plain dict and is no longer
+    accepted. Only a live, gateway-minted instance authorizes.
+    """
+
+    chat_id: str
+
 
 @dataclass
 class InboundMessage:
@@ -39,6 +64,7 @@ class InboundMessage:
     require_existing_session: bool = False
     input_role: Literal["user", "system"] | None = None
     session_generation: str | None = None  # Trusted identity assigned at session admission
+    secret_continuation: "ApprovedSecretContinuation | None" = field(default=None, kw_only=True)
 
     @property
     def session_key(self) -> str:

@@ -1,4 +1,30 @@
 {
+  "secretApproval": {
+    "result": "シークレットへのアクセス要求の結果",
+    "title": "このシークレットへのアクセスを許可しますか？",
+    "deadline": "リクエストの有効期限：",
+    "duration": "許可する期間",
+    "once": "1 回のみ",
+    "session": "このセッション中",
+    "timed": "15 分間",
+    "deny": "拒否",
+    "approve": "許可",
+    "failed": "決定を確認できませんでした。再試行する前にチャットを確認してください。"
+  },
+  "secretApprovals": {
+    "title": "有効なシークレット承認",
+    "revoke": "取り消す",
+    "scope": {
+      "once": "1 回のみ",
+      "session": "このセッション中",
+      "timed": "時間制限あり"
+    },
+    "expiresIn": "{{seconds}} 秒後に期限",
+    "revoked": "取り消した",
+    "unconfirmed": "ゲートウェイから確認応答がありません。承認は有効なままかもしれません。",
+    "result": "取り消しました。",
+    "failed": "取り消しを確認できませんでした。再試行する前にチャットを確認してください。"
+  },
   "updates": {
     "guide": {
       "entry": "{{method}}で更新",

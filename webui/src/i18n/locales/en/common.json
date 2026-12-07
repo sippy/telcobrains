@@ -1,4 +1,30 @@
 {
+  "secretApproval": {
+    "result": "Secret request result",
+    "title": "Allow access to this secret?",
+    "deadline": "Request expires:",
+    "duration": "Allow access for",
+    "once": "One use",
+    "session": "This session",
+    "timed": "15 minutes",
+    "deny": "Deny",
+    "approve": "Approve",
+    "failed": "Could not confirm the decision. Check the chat before trying again."
+  },
+  "secretApprovals": {
+    "title": "Active secret approvals",
+    "revoke": "Revoke",
+    "scope": {
+      "once": "One use",
+      "session": "This session",
+      "timed": "Timed"
+    },
+    "expiresIn": "expires in {{seconds}}s",
+    "revoked": "Revoked",
+    "unconfirmed": "No confirmation received from the gateway. The approval may still be active.",
+    "result": "Revoked.",
+    "failed": "Could not confirm the revocation. Check the chat before trying again."
+  },
   "updates": {
     "guide": {
       "entry": "Update via {{method}}",

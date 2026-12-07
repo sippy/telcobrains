@@ -603,6 +603,8 @@ class SubagentManager:
         tools_config: ToolsConfig | None = None,
         exec_manager: ExecSessionManager | None = None,
     ) -> ToolRegistry:
+        from nanobot.secrets.service import resolve_secret_service
+
         root = self.workspace
         registry = ToolRegistry()
         cfg = tools_config if tools_config is not None else self._subagent_tools_config()
@@ -616,6 +618,7 @@ class SubagentManager:
                 restrict_to_workspace=cfg.restrict_to_workspace,
                 workspace=root,
             ),
+            secret_service=resolve_secret_service(),
         )
         ToolLoader().load(ctx, registry, scope="subagent")
         return registry

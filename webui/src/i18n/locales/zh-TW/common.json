@@ -1,4 +1,30 @@
 {
+  "secretApproval": {
+    "result": "密鑰存取請求結果",
+    "title": "允許存取此密鑰嗎？",
+    "deadline": "請求到期時間：",
+    "duration": "授權期限",
+    "once": "僅限一次",
+    "session": "本次工作階段",
+    "timed": "15 分鐘",
+    "deny": "拒絕",
+    "approve": "核准",
+    "failed": "無法確認此決定。請先查看聊天記錄，再重試。"
+  },
+  "secretApprovals": {
+    "title": "目前密鑰核准",
+    "revoke": "撤銷",
+    "scope": {
+      "once": "僅限一次",
+      "session": "本次工作階段",
+      "timed": "限時"
+    },
+    "expiresIn": "{{seconds}} 秒後到期",
+    "revoked": "已撤銷",
+    "unconfirmed": "未收到閘道器確認。此核准可能仍有效。",
+    "result": "已撤銷。",
+    "failed": "無法確認撤銷操作。請先查看聊天記錄，再重試。"
+  },
   "updates": {
     "guide": {
       "entry": "透過{{method}}更新",

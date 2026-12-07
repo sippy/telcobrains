@@ -33,6 +33,9 @@ from nanobot.bus.outbound_events import (
     RetryStatusEvent,
     RetryWaitEvent,
     RuntimeModelUpdatedEvent,
+    SecretApprovalEntry,
+    SecretApprovalRequestedEvent,
+    SecretApprovalsListedEvent,
     SessionUpdatedEvent,
     TurnEndEvent,
     TurnModelUpdatedEvent,
@@ -2487,6 +2490,83 @@ async def test_send_delivers_json_message_with_media_and_reply() -> None:
     assert payload["text"] == "hello"
     assert payload["reply_to"] == "m1"
     assert payload["media"] == ["/tmp/a.png"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("static_token", ["", "static"])
+async def test_secret_approval_reaches_only_same_chat_authenticated_webui(static_token) -> None:
+    channel = _ch(MessageBus(), token=static_token)
+    first, second, other_chat, ordinary = (AsyncMock() for _ in range(4))
+    for conn in (first, second, ordinary):
+        channel._attach(conn, "one")
+    channel._attach(other_chat, "other")
+    for conn in (first, second, other_chat):
+        token = channel.gateway.tokens.issue_token(300, audience="webui")
+        assert channel._authorize_websocket_handshake(conn, {"token": [token]}) is None
+    query = {"token": [static_token]} if static_token else {}
+    assert channel._authorize_websocket_handshake(ordinary, query) is None
+
+    await channel.send(OutboundMessage(
+        channel="websocket", chat_id="one", content="ignored",
+        event=SecretApprovalRequestedEvent("rid", "api", "sync", 1834567890.25),
+    ))
+    for conn in (first, second):
+        conn.send.assert_awaited_once()
+        assert json.loads(conn.send.call_args.args[0]) == {
+            "type": "secret_approval_requested", "chat_id": "one", "request_id": "rid",
+            "name": "api", "purpose": "sync", "expires_at": 1834567890.25,
+        }
+    for conn in (other_chat, ordinary):
+        conn.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_secret_approvals_listed_reaches_only_same_chat_webui_without_persistence(
+    monkeypatch,
+) -> None:
+    """Regression: the /secret list control frame keeps the approval frame's
+    exact wire shape, audience and live-only policy: the exact payload goes
+    only to WebUI-authenticated subscribers of the same chat, and the frame
+    is never written to the transcript (so it can never be replayed from
+    history hydration or attach replay)."""
+    channel = _ch(MessageBus())
+    first, second, other_chat, ordinary = (AsyncMock() for _ in range(4))
+    for conn in (first, second, ordinary):
+        channel._attach(conn, "one")
+    channel._attach(other_chat, "other")
+    for conn in (first, second, other_chat):
+        token = channel.gateway.tokens.issue_token(300, audience="webui")
+        assert channel._authorize_websocket_handshake(conn, {"token": [token]}) is None
+
+    persisted: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    recorder = channel._outbound._transcripts
+
+    async def no_persist(*args: Any, **kwargs: Any) -> bool:
+        persisted.append((args, kwargs))
+        return True
+
+    monkeypatch.setattr(recorder, "prepare_and_append", no_persist)
+    monkeypatch.setattr(recorder, "prepare_event", no_persist)
+
+    await channel.send(OutboundMessage(
+        channel="websocket", chat_id="one", content="ignored",
+        event=SecretApprovalsListedEvent(approvals=(
+            SecretApprovalEntry("api", "session", None),
+            SecretApprovalEntry("api", "ttl", 1834567890.25),
+        )),
+    ))
+    for conn in (first, second):
+        conn.send.assert_awaited_once()
+        assert json.loads(conn.send.call_args.args[0]) == {
+            "type": "secret_approvals_listed", "chat_id": "one",
+            "approvals": [
+                {"name": "api", "scope": "session", "expires_at": None},
+                {"name": "api", "scope": "ttl", "expires_at": 1834567890.25},
+            ],
+        }
+    for conn in (other_chat, ordinary):
+        conn.send.assert_not_awaited()
+    assert persisted == []
 
 
 @pytest.mark.asyncio

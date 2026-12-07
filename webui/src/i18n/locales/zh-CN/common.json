@@ -1,4 +1,30 @@
 {
+  "secretApproval": {
+    "result": "密钥访问请求结果",
+    "title": "允许访问此密钥吗？",
+    "deadline": "请求到期时间：",
+    "duration": "授权期限",
+    "once": "仅一次",
+    "session": "本次会话",
+    "timed": "15 分钟",
+    "deny": "拒绝",
+    "approve": "批准",
+    "failed": "无法确认此决定。请先检查聊天记录，再重试。"
+  },
+  "secretApprovals": {
+    "title": "当前密钥审批",
+    "revoke": "撤销",
+    "scope": {
+      "once": "仅一次",
+      "session": "本次会话",
+      "timed": "限时"
+    },
+    "expiresIn": "{{seconds}} 秒后到期",
+    "revoked": "已撤销",
+    "unconfirmed": "未收到网关确认。该审批可能仍有效。",
+    "result": "已撤销。",
+    "failed": "无法确认撤销操作。请先检查聊天记录，再重试。"
+  },
   "updates": {
     "guide": {
       "entry": "通过{{method}}更新",

@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from nanobot.config.schema import ProvidersConfig, ToolsConfig
     from nanobot.cron.service import CronService
     from nanobot.providers.factory import ProviderSnapshot
+    from nanobot.secrets.service import SecretService
     from nanobot.security.workspace_access import WorkspaceSandboxStatus, WorkspaceScope
     from nanobot.session.manager import SessionManager
     from nanobot.utils.llm_runtime import LLMRuntime
@@ -48,6 +49,8 @@ class RequestContext:
     persist_session: bool = True
     # Effective tool scope; injected inputs retain the active run's scope.
     workspace_scope: WorkspaceScope | None = None
+    # Only a session worker may register a requesting run for secret approval.
+    can_resume_secret_approval: bool = field(default=False, kw_only=True)
 
 
 @runtime_checkable
@@ -106,3 +109,4 @@ class ToolContext:
     workspace_sandbox: WorkspaceSandboxStatus | None = None
     runtime_control: RuntimeControl | None = None
     resolve_model_preset: Callable[[str], LLMRuntime] | None = None
+    secret_service: "SecretService | None" = None

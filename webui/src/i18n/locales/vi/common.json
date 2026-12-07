@@ -1,4 +1,30 @@
 {
+  "secretApproval": {
+    "result": "Kết quả yêu cầu truy cập bí mật",
+    "title": "Cho phép truy cập bí mật này?",
+    "deadline": "Yêu cầu hết hạn lúc:",
+    "duration": "Thời hạn truy cập",
+    "once": "Một lần",
+    "session": "Phiên này",
+    "timed": "15 phút",
+    "deny": "Từ chối",
+    "approve": "Phê duyệt",
+    "failed": "Không thể xác nhận quyết định. Hãy kiểm tra cuộc trò chuyện trước khi thử lại."
+  },
+  "secretApprovals": {
+    "title": "Phê duyệt bí mật đang hoạt động",
+    "revoke": "Thu hồi",
+    "scope": {
+      "once": "Một lần",
+      "session": "Phiên này",
+      "timed": "Có thời hạn"
+    },
+    "expiresIn": "hết hạn sau {{seconds}}s",
+    "revoked": "Đã thu hồi",
+    "unconfirmed": "Không nhận được xác nhận từ gateway. Phê duyệt có thể vẫn còn hiệu lực.",
+    "result": "Đã thu hồi.",
+    "failed": "Không thể xác nhận việc thu hồi. Hãy kiểm tra cuộc trò chuyện trước khi thử lại."
+  },
   "updates": {
     "guide": {
       "entry": "Cập nhật qua {{method}}",

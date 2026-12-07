@@ -86,13 +86,31 @@ def _tool_event_arguments(tool_call: Any) -> dict[str, Any]:
     return cast(dict[str, Any], arguments) if isinstance(arguments, dict) else {}
 
 
+def scrub_tool_event_field(value: Any) -> Any:
+    """Redact tracked secrets from a tool-event field (args or result).
+
+    Progress payloads are logged and/or persisted by the WebUI, so a lease key
+    or value in the tool arguments (e.g. the exec command) or the tool result
+    must not reach them. The model still gets the key from the in-memory result.
+    """
+    from nanobot.secrets.scrub import scrub_durable
+
+    if isinstance(value, str):
+        return scrub_durable(value)
+    if isinstance(value, dict):
+        return {key: scrub_tool_event_field(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [scrub_tool_event_field(item) for item in value]
+    return value
+
+
 def build_tool_event_start_payload(tool_call: Any) -> dict[str, Any]:
     return {
         "version": 1,
         "phase": "start",
         "call_id": str(getattr(tool_call, "id", "") or ""),
         "name": getattr(tool_call, "name", ""),
-        "arguments": _tool_event_arguments(tool_call),
+        "arguments": scrub_tool_event_field(_tool_event_arguments(tool_call)),
         "result": None,
         "error": None,
         "files": [],
@@ -126,8 +144,8 @@ def build_tool_event_finish_payloads(context: AgentHookContext) -> list[dict[str
             "phase": phase,
             "call_id": str(getattr(tool_call, "id", "") or ""),
             "name": getattr(tool_call, "name", ""),
-            "arguments": _tool_event_arguments(tool_call),
-            "result": result if phase == "end" else None,
+            "arguments": scrub_tool_event_field(_tool_event_arguments(tool_call)),
+            "result": scrub_tool_event_field(result) if phase == "end" else None,
             "error": None,
             "files": files,
             "embeds": embeds,

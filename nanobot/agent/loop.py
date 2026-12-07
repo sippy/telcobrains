@@ -48,6 +48,7 @@ from nanobot.agent.turn_hooks import AgentTurnHookSpec, build_agent_turn_hook
 from nanobot.bus.events import (
     INBOUND_META_MODEL_OPTIONS,
     INBOUND_META_RUNTIME_CONTROL,
+    INBOUND_META_TURN_ID,
     INBOUND_META_USER_SHELL,
     RUNTIME_CONTROL_SESSION_DISCARD,
     InboundMessage,
@@ -70,7 +71,6 @@ from nanobot.llm_usage.context import source_from_request
 from nanobot.providers.base import LLMProvider, LLMUsage, ProviderConversationState
 from nanobot.providers.claude_cli_provider import ClaudeCLIProvider
 from nanobot.providers.factory import ProviderSnapshot
-from nanobot.providers.fallback_provider import FallbackProvider
 from nanobot.providers.model_options import ModelOptions
 from nanobot.providers.openai_compat_provider import OpenAICompatProvider
 from nanobot.runtime_admission import RuntimeMaintenanceError
@@ -83,6 +83,7 @@ from nanobot.runtime_context import (
     resolve_runtime_context,
     runtime_context_blocks_from_metadata,
 )
+from nanobot.secrets.continuation import ApprovedSecretContinuation
 from nanobot.security.workspace_access import (
     WORKSPACE_SCOPE_METADATA_KEY,
     WorkspaceScopeResolver,
@@ -133,10 +134,32 @@ if TYPE_CHECKING:
         ToolsConfig,
     )
     from nanobot.cron.service import CronService
+    from nanobot.secrets.scrub import Scrubber
     from nanobot.triggers.local_store import LocalTriggerStore
 
 _T = TypeVar("_T")
 _SUBAGENT_PROVIDER_TASK_META = "subagent_provider_task_id"
+
+
+def command_is_user_turn(
+    msg: InboundMessage,
+    original_user_text: str | None,
+    automation_metadata: bool,
+) -> bool:
+    """Whether a slash command on ``msg`` is a genuine user turn.
+
+    Slash commands are a user-control surface (e.g. ``/secret approve``), so
+    agent, system-channel, cron (automation) and subagent messages never count.
+    The agent's session-message tool publishes on channel ``"system"`` with
+    ``input_role="user"``; the ``channel != "system"`` clause rejects it, so an
+    agent-originated message can never dispatch an approval command.
+    """
+    return (
+        original_user_text is not None
+        and not automation_metadata
+        and msg.channel != "system"
+        and msg.sender_id != "subagent"
+    )
 _SUBAGENT_TERMINAL_WAIT_SECONDS = 300.0
 
 
@@ -580,6 +603,9 @@ class AgentLoop:
     _PENDING_USER_TURN_KEY = "pending_user_turn"
     _PROVIDER_STATE_CHECKPOINT_VERSION_KEY = "provider_state_checkpoint_version"
     _PROVIDER_STATE_CHECKPOINT_VERSION = "v1"
+    # Secret values/lease keys registered by the secret_lease tool are redacted
+    # from the durable tool-result copy here; None means secret leases are off.
+    _secret_scrubber: "Scrubber | None" = None
 
     def __init__(
         self,
@@ -974,6 +1000,7 @@ class AgentLoop:
         from nanobot.agent.tools.context import ToolContext
         from nanobot.agent.tools.loader import ToolLoader
         from nanobot.agent.tools.session_messages import session_message_runtime_context
+        from nanobot.secrets.service import resolve_secret_service
 
         self.register_runtime_context_provider(session_message_runtime_context)
         runtime_control = AgentRuntimeControl(self)
@@ -995,9 +1022,13 @@ class AgentLoop:
             workspace_sandbox=self.workspace_scopes.sandbox_status,
             runtime_control=runtime_control,
             resolve_model_preset=self.runtime_resolver.resolve_preset,
+            secret_service=resolve_secret_service(),
         )
         loader = ToolLoader()
         registered = loader.load(ctx, self.tools)
+        # Keep the process scrubber for durable-history redaction. The scrubber
+        # is a no-op while no secret value or lease key has been registered.
+        self._secret_scrubber = ctx.secret_service.scrubber if ctx.secret_service is not None else None
 
         logger.info("Registered {} tools: {}", len(registered), registered)
 
@@ -1139,6 +1170,7 @@ class AgentLoop:
             message_metadata=_prompt_scope_metadata(ctx.msg.metadata),
             session_metadata=_prompt_scope_metadata(ctx.session.metadata),
         )
+        _, automation_metadata = automation_history_overrides(ctx.msg.metadata)
         return RequestContext(
             channel=ctx.delivery.route.channel,
             chat_id=ctx.delivery.route.chat_id,
@@ -1156,6 +1188,13 @@ class AgentLoop:
             log_content=ctx.session.policy.log_content and not ctx.ephemeral,
             persist_session=ctx.session.policy.persist and not ctx.ephemeral,
             can_receive_background_results=self._running,
+            can_resume_secret_approval=(
+                ctx.pending_queue is not None and ctx.session.policy.persist and not ctx.ephemeral
+                and (
+                    command_is_user_turn(ctx.msg, ctx.original_user_text, bool(automation_metadata))
+                    or isinstance(ctx.msg.secret_continuation, ApprovedSecretContinuation)
+                )
+            ),
         )
 
     async def _resolve_runtime_context_for_turn(
@@ -1883,6 +1922,39 @@ class AgentLoop:
         )
         return pending_msg
 
+    async def enqueue_secret_continuation(
+        self, chat_id: str, continuation: ApprovedSecretContinuation,
+    ) -> None:
+        """Enqueue an authenticated approval as an independent, hidden turn."""
+        target = continuation.target
+        if target.session_key != f"websocket:{chat_id}":
+            return
+        with suppress(SessionExecutionClosedError, RuntimeMaintenanceError):
+            await self._enqueue_session_message(InboundMessage(
+                channel="websocket",
+                sender_id="system:secret-approval",
+                chat_id=chat_id,
+                input_role="system",
+                content=(
+                    f"Secret approval request {continuation.request_id} was approved. "
+                    "Continue the requesting task from the conversation context. "
+                    "If a lease is still needed, call secret_lease explicitly; "
+                    "approval did not issue a lease. Do not repeat completed work."
+                ),
+                metadata={
+                    "webui": True,
+                    "_wants_stream": True,
+                    INBOUND_META_TURN_ID: f"secret-approval:{continuation.request_id}",
+                    turn_continuation.INTERNAL_CONTINUATION_META: True,
+                    REQUEST_ORIGIN_METADATA_KEY: {
+                        "message_id": target.message_id, "turn_id": target.turn_id,
+                    },
+                },
+                require_existing_session=True,
+                session_generation=target.session_generation,
+                secret_continuation=continuation,
+            ))
+
     async def _enqueue_session_message(self, msg: InboundMessage) -> None:
         self._pending_queues.check_admission()
         self.bus.admission.check()
@@ -1980,7 +2052,8 @@ class AgentLoop:
         try:
             async with AsyncExitStack() as execution:
                 try:
-                    if recovery_admission is not None:
+                    continuation = msg.secret_continuation
+                    if recovery_admission is not None and continuation is None:
                         recovery_id = msg.metadata.get(RECOVERY_INBOUND_METADATA_KEY)
                         if isinstance(recovery_id, str) and recovery_id:
                             current_task = asyncio.current_task()
@@ -1993,7 +2066,17 @@ class AgentLoop:
                     await execution.enter_async_context(lock)
                     await execution.enter_async_context(gate)
                     processing = True
-                    await self.sessions.state.read(session_key)
+                    current_session = await self.sessions.state.read(session_key)
+                    if isinstance(continuation, ApprovedSecretContinuation):
+                        target = continuation.target
+                        if (
+                            current_session is None or not current_session.policy.persist
+                            or target.session_key != session_key
+                            or target.session_generation != current_session.generation
+                            or request_origin_from_metadata(current_session.metadata)
+                            != {"message_id": target.message_id, "turn_id": target.turn_id}
+                        ):
+                            return
                     delivery = self.turn_delivery_factory.create(
                         msg,
                         session_key,
@@ -2197,7 +2280,13 @@ class AgentLoop:
         attributes: Mapping[str, Any] | None = None,
         session: Session | None = None,
     ) -> OutboundMessage | None:
-        kind = TurnKind.USER if msg.is_user_input else TurnKind.SYSTEM
+        # The provider continuation follows the regular transcript path, but is
+        # not a new user input (no acceptance, command authority or user row).
+        kind = (
+            TurnKind.USER
+            if msg.is_user_input or isinstance(msg.secret_continuation, ApprovedSecretContinuation)
+            else TurnKind.SYSTEM
+        )
         if kind is TurnKind.SYSTEM:
             destination = (
                 msg.chat_id.split(":", 1) if ":" in msg.chat_id else ("cli", msg.chat_id)
@@ -2471,12 +2560,7 @@ class AgentLoop:
         session = ctx.require_session()
         raw = command_text(ctx.msg)
         _, automation_metadata = automation_history_overrides(ctx.msg.metadata)
-        is_user_turn = (
-            ctx.original_user_text is not None
-            and not automation_metadata
-            and ctx.msg.channel != "system"
-            and ctx.msg.sender_id != "subagent"
-        )
+        is_user_turn = command_is_user_turn(ctx.msg, ctx.original_user_text, automation_metadata)
         cmd_ctx = CommandContext(
             msg=ctx.msg,
             session=session,
@@ -2788,6 +2872,60 @@ class AgentLoop:
 
         return filtered
 
+    def _scrub_persisted_content(self, content: object) -> object:
+        """Redact tracked secret values/keys from the durable tool-result copy.
+
+        Only the persisted copy is changed; the model already holds the
+        transient result for the current turn. A no-op while no secret value or
+        lease key is registered.
+        """
+        scrubber = self._secret_scrubber
+        if scrubber is None or not scrubber.values:
+            return content
+        if isinstance(content, str):
+            return scrubber.scrub(content)
+        if isinstance(content, list):
+            scrubbed: list[object] = []
+            changed = False
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                    redacted = scrubber.scrub(cast(str, block["text"]))
+                    if redacted != block["text"]:
+                        changed = True
+                    scrubbed.append({**block, "text": redacted})
+                else:
+                    scrubbed.append(block)
+            return scrubbed if changed else content
+        return content
+
+    def _scrub_persisted_tool_calls(self, entry: dict[str, Any]) -> None:
+        """Redact tracked secret values/keys from durable tool-call arguments.
+
+        The ``exec`` command that unlocks a lease inlines the key in its
+        arguments; scrub that from the persisted copy only. New dicts are built
+        so the in-memory tool_call the model already saw is left intact.
+        """
+        scrubber = self._secret_scrubber
+        if scrubber is None or not scrubber.values:
+            return
+        tool_calls = entry.get("tool_calls")
+        if not isinstance(tool_calls, list):
+            return
+        scrubbed: list[object] = []
+        changed = False
+        for tool_call in tool_calls:
+            if isinstance(tool_call, dict) and isinstance(tool_call.get("function"), dict):
+                fn = cast(dict[str, Any], tool_call["function"])
+                args = fn.get("arguments")
+                if isinstance(args, str):
+                    redacted = scrubber.scrub(args)
+                    if redacted != args:
+                        changed = True
+                        tool_call = {**tool_call, "function": {**fn, "arguments": redacted}}
+            scrubbed.append(tool_call)
+        if changed:
+            entry["tool_calls"] = scrubbed
+
     @staticmethod
     def _validated_checkpoint_boundary(
         checkpoint: SessionSummaryCheckpoint | None,
@@ -2900,6 +3038,9 @@ class AgentLoop:
                     )
                     continue
                 fulfilled_tool_call_ids.add(tool_call_id_str)
+                # Redact any tracked secret value or lease key from the durable
+                # copy; the model still holds the transient result this turn.
+                content = self._scrub_persisted_content(content)
                 # Preserve model-visible text for replay; redact only inline images.
                 if isinstance(content, list):
                     filtered = self._redact_persisted_tool_images(
@@ -2911,12 +3052,15 @@ class AgentLoop:
                             {"type": "text", "text": "[tool result omitted during persistence]"}
                         ]
                     entry["content"] = filtered
+                else:
+                    entry["content"] = content
             elif role == "user" and isinstance(content, list):
                 if not content:
                     continue
                 if store_images and session.policy.persist:
                     entry["content"] = persist_user_image_blocks(cast(list[object], content))
             entry.setdefault("timestamp", datetime.now().isoformat())
+            self._scrub_persisted_tool_calls(entry)
             session.messages.append(entry)
             if role == "user" and isinstance(followup_id, str) and followup_id:
                 saved_followup_ids.add(followup_id)

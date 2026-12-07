@@ -1,4 +1,30 @@
 {
+  "secretApproval": {
+    "result": "Hasil permintaan akses rahasia",
+    "title": "Izinkan akses ke rahasia ini?",
+    "deadline": "Permintaan berakhir pada:",
+    "duration": "Durasi akses",
+    "once": "Sekali pakai",
+    "session": "Sesi ini",
+    "timed": "15 menit",
+    "deny": "Tolak",
+    "approve": "Setujui",
+    "failed": "Keputusan tidak dapat dikonfirmasi. Periksa percakapan sebelum mencoba lagi."
+  },
+  "secretApprovals": {
+    "title": "Persetujuan rahasia aktif",
+    "revoke": "Cabut",
+    "scope": {
+      "once": "Sekali pakai",
+      "session": "Sesi ini",
+      "timed": "Berdurasi"
+    },
+    "expiresIn": "berakhir dalam {{seconds}}s",
+    "revoked": "Dicabut",
+    "unconfirmed": "Tidak ada konfirmasi dari gerbang. Persetujuan mungkin masih aktif.",
+    "result": "Dicabut.",
+    "failed": "Pencabutan tidak dapat dikonfirmasi. Periksa percakapan sebelum mencoba lagi."
+  },
   "updates": {
     "guide": {
       "entry": "Perbarui melalui {{method}}",

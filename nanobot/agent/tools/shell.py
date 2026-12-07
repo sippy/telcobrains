@@ -9,10 +9,13 @@ import sys
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import unquote
 
 from loguru import logger
+
+if TYPE_CHECKING:
+    from nanobot.secrets.scrub import Scrubber
 
 from nanobot.agent.tools.base import Tool, ToolResult
 from nanobot.agent.tools.context import ToolContext, current_request_session_key
@@ -133,6 +136,13 @@ class ExecTool(Tool):
     @classmethod
     def create(cls, ctx: ToolContext) -> Tool:
         cfg = ctx.config.exec
+        ro_binds = list(cfg.sandbox_ro_binds or [])
+        # Bind the lease directory (read-only) into the sandbox only when the
+        # bwrap backend is active, so nbsecret can reach the per-lease socket.
+        if cfg.sandbox == "bwrap" and ctx.secret_service is not None:
+            lease_dir = str(ctx.secret_service.lease_dir)
+            if lease_dir not in ro_binds:
+                ro_binds.append(lease_dir)
         return cls(
             working_dir=ctx.workspace,
             max_runtime=cfg.max_runtime,
@@ -145,12 +155,13 @@ class ExecTool(Tool):
             sandbox_launcher=cfg.sandbox_launcher,
             path_prepend=cfg.path_prepend,
             path_append=cfg.path_append,
-            sandbox_ro_binds=cfg.sandbox_ro_binds,
+            sandbox_ro_binds=ro_binds,
             sandbox_rw_binds=cfg.sandbox_rw_binds,
             allowed_env_keys=cfg.allowed_env_keys,
             allow_patterns=cfg.allow_patterns,
             deny_patterns=cfg.deny_patterns,
             session_manager=ctx.exec_session_manager,
+            secret_scrubber=ctx.secret_service.scrubber if ctx.secret_service is not None else None,
         )
 
     def __init__(
@@ -175,9 +186,11 @@ class ExecTool(Tool):
         idle_timeout: int = 300,
         idle_action: Literal["report", "terminate"] = "report",
         sandbox_launcher: str = "",
+        secret_scrubber: "Scrubber | None" = None,
     ):
         if timeout is not None and max_runtime is not None:
             raise ValueError("timeout and max_runtime are mutually exclusive")
+        self._secret_scrubber = secret_scrubber
         values: dict[str, Any] = {"idle_timeout": idle_timeout, "idle_action": idle_action}
         if (runtime := max_runtime if max_runtime is not None else timeout) is not None:
             values["max_runtime"] = runtime
@@ -323,6 +336,10 @@ class ExecTool(Tool):
                 ),
             )
             result = format_session_poll(session_id, poll)
+            if self._secret_scrubber is not None:
+                # Redact any tracked secret value or lease key a command printed,
+                # so it does not persist in the session transcript or logs.
+                result = self._secret_scrubber.scrub(result)
             if not poll.done:
                 result += "\nInitial wait ended; session remains active."
             return ToolResult.error(result) if poll.failed else result

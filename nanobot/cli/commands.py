@@ -47,6 +47,7 @@ from nanobot.cli.runtime_config import (  # noqa: E402
     _print_model_setup_steps,
     _provider_setup_error,
 )
+from nanobot.cli.secret import secret_app  # noqa: E402
 from nanobot.cli.update import update  # noqa: E402
 from nanobot.cli.webui import webui  # noqa: E402
 from nanobot.cli.webui_support import (  # noqa: E402
@@ -576,6 +577,7 @@ def status(
 
 
 app.add_typer(provider_app, name="provider")
+app.add_typer(secret_app, name="secret")
 
 
 if __name__ == "__main__":

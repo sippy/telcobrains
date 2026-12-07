@@ -127,6 +127,7 @@ dev = [
 [project.scripts]
 nanobot = "nanobot.cli.entry:main"
 nanobot-desktop-tui = "nanobot.cli.desktop_tui:main"
+nbsecret = "nanobot.secrets.client:main"
 
 [build-system]
 requires = ["hatchling", "filelock>=3.25.2"]

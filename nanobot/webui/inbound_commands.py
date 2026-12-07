@@ -17,6 +17,8 @@ from nanobot.bus.events import (
     INBOUND_META_LOCAL_MEDIA,
     INBOUND_META_MODEL_OPTIONS,
     INBOUND_META_USER_SHELL,
+    INBOUND_META_WEBUI_TRUSTED,
+    WebUITrusted,
 )
 from nanobot.channels.websocket.attachment_policy import validate_attachment_batch
 from nanobot.channels.websocket.attachment_store import AttachmentUploadError
@@ -755,6 +757,14 @@ class WebUICommandRouter:
             metadata["webui"] = True
             metadata.update(self._transcripts.client_turn_metadata(envelope.get("turn_id")))
         trusted_webui = metadata.get("webui") is True and connection in self._webui_connections
+        if trusted_webui:
+            # Gateway-minted ingress provenance: this message arrived on a
+            # connection authenticated through the WebUI handshake (WebUI
+            # audience bootstrap token or trusted proxy) via the WebUI message
+            # route, bound to the exact admitted chat. Privilege surfaces (e.g.
+            # the /secret command) accept only this typed capability — a raw or
+            # programmatic event's JSON-shaped dict is never a WebUITrusted.
+            metadata[INBOUND_META_WEBUI_TRUSTED] = WebUITrusted(chat_id=chat_id)
         # The settings Restart button uses the existing silent command protocol.
         # Its routing chat ID is not a new conversation or a workspace update.
         restart_control = (

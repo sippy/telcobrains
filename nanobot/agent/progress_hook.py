@@ -9,11 +9,13 @@ from loguru import logger
 from nanobot.agent.hook import AgentHook, AgentHookContext
 from nanobot.bus.outbound_events import ProgressEvent, StreamDeltaEvent, StreamEndEvent
 from nanobot.events import NO_EVENTS, EventSink
+from nanobot.secrets.scrub import scrub_durable
 from nanobot.security.workspace_access import current_tool_workspace
 from nanobot.utils.helpers import IncrementalThinkExtractor, strip_think
 from nanobot.utils.progress_events import (
     build_tool_event_finish_payloads,
     build_tool_event_start_payload,
+    scrub_tool_event_field,
 )
 
 
@@ -102,13 +104,14 @@ class AgentProgressHook(AgentHook):
         arguments = event.get("arguments")
         if not isinstance(arguments, dict):
             arguments = {}
+        result = event.get("result") if phase == "end" else None
         payload: dict[str, Any] = {
             "version": 1,
             "phase": phase,
             "call_id": str(call_id),
             "name": name,
-            "arguments": arguments,
-            "result": event.get("result") if phase == "end" else None,
+            "arguments": scrub_tool_event_field(arguments),
+            "result": scrub_tool_event_field(result),
             "error": event.get("error") if phase == "error" else None,
             "files": [],
             "embeds": [],
@@ -119,7 +122,7 @@ class AgentProgressHook(AgentHook):
             logger.info(
                 "Provider-hosted tool call: {}({})",
                 name,
-                json.dumps(arguments, ensure_ascii=False)[:200]
+                scrub_durable(json.dumps(arguments, ensure_ascii=False))[:200]
                 if self._log_content else "[content hidden]",
             )
             return
@@ -134,7 +137,7 @@ class AgentProgressHook(AgentHook):
 
         for tc in context.tool_calls:
             args_str = (
-                json.dumps(tc.arguments, ensure_ascii=False)[:200]
+                scrub_durable(json.dumps(tc.arguments, ensure_ascii=False))[:200]
                 if self._log_content else "[content hidden]"
             )
             logger.info("Tool call: {}({})", tc.name, args_str)

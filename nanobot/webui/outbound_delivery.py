@@ -18,6 +18,8 @@ from nanobot.bus.outbound_events import (
     RetryStatusEvent,
     RetryWaitEvent,
     RuntimeModelUpdatedEvent,
+    SecretApprovalRequestedEvent,
+    SecretApprovalsListedEvent,
     SessionUpdatedEvent,
     SideChannelReplyEvent,
     TurnEndEvent,
@@ -51,6 +53,8 @@ from nanobot.webui.outbound_wire import (
     MessageWirePayload,
     NotificationProjection,
     RuntimeModelWirePayload,
+    SecretApprovalWirePayload,
+    SecretApprovalsWirePayload,
     SessionUpdatedWirePayload,
     StreamWirePayload,
     TurnModelWirePayload,
@@ -89,6 +93,8 @@ class WebUIOutboundTransport(Protocol):
     """Snapshot recipients and enqueue already projected public JSON frames."""
 
     def webui_recipients(self, audience: WebUIAudience) -> tuple[ServerConnection, ...]: ...
+
+    async def webui_send_private_chat(self, chat_id: str, raw: str, *, label: str) -> None: ...
 
     async def webui_send_raw(
         self, connection: ServerConnection, raw: str, *, label: str = "",
@@ -278,6 +284,30 @@ class WebUIOutboundDelivery:
             await self._context_graph.observe_prompt(
                 msg.chat_id, event.sources, msg.metadata, system_sources=event.system_sources,
                 persistent=self._temporary_chats.should_persist_transcript(msg.chat_id),
+            )
+            return
+        if isinstance(event, SecretApprovalRequestedEvent):
+            # Live control frame only: never persist or send to ordinary chat subscribers.
+            approval: SecretApprovalWirePayload = {
+                "type": "secret_approval_requested", "chat_id": msg.chat_id,
+                "request_id": event.request_id, "name": event.name,
+                "purpose": event.purpose, "expires_at": event.expires_at,
+            }
+            await self._transport.webui_send_private_chat(
+                msg.chat_id, await _encode_payload(approval), label=" secret_approval_requested ",
+            )
+            return
+        if isinstance(event, SecretApprovalsListedEvent):
+            # Live control frame only: never persist or send to ordinary chat subscribers.
+            listing: SecretApprovalsWirePayload = {
+                "type": "secret_approvals_listed", "chat_id": msg.chat_id,
+                "approvals": [
+                    {"name": entry.name, "scope": entry.scope, "expires_at": entry.expires_at}
+                    for entry in event.approvals
+                ],
+            }
+            await self._transport.webui_send_private_chat(
+                msg.chat_id, await _encode_payload(listing), label=" secret_approvals_listed ",
             )
             return
         if isinstance(event, PairingChanged):
