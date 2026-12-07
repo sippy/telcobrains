@@ -48,18 +48,22 @@ import {
   MAX_WORKBENCH_PANES,
   addWorkbenchPane,
   attachWorkbenchPane,
+  createFolderGroup,
   createWorkbenchTab,
   detachWorkbenchPane,
   dissolveWorkbenchTab,
+  isFolderGroup,
   orderWorkbenchTabs,
   reconcileWorkbench,
   renameWorkbenchTab,
   setWorkbenchLayout,
   setWorkbenchPaneLayoutOrder,
   setWorkbenchSplitRatios,
+  setWorkbenchTabMode,
   workbenchTab,
   workbenchTabForPane,
   type WorkbenchState,
+  type WorkbenchTabMode,
 } from "@/components/workbench/workbench-model";
 import { ToastProvider, useToast, type ToastNotice } from "@/components/ui/toast";
 import {
@@ -72,7 +76,7 @@ import { useLocalGateway } from "@/hooks/useLocalGateway";
 import { useSessions } from "@/hooks/useSessions";
 import { useReconnectRuns } from "@/hooks/useReconnectRuns";
 import { useDeferredTitleRefresh } from "@/hooks/useDeferredTitleRefresh";
-import { useSidebarState } from "@/hooks/useSidebarState";
+import { isPermanentSaveRefusal, isTerminalSaveFailure, useSidebarState } from "@/hooks/useSidebarState";
 import { useSkills } from "@/hooks/useSkills";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { useAppViewport } from "@/hooks/useAppViewport";
@@ -483,6 +487,7 @@ function Shell({
     loading: sidebarStateLoading,
     update: updateSidebarState,
     save: saveSidebarState,
+    commit: commitSidebarState,
     rename: onRequestRename,
   } =
     useSidebarState(sessions, sessionsLoaded);
@@ -519,14 +524,35 @@ function Shell({
   const [sessionSearchOpen, setSessionSearchOpen] = useState(false);
   const mobileWorkbench = useMediaQuery("(max-width: 767px)");
   const workbenchState = sidebarState.workbench;
-  const updateWorkbenchState = useCallback((
+  // Mirror the current workbench for callbacks that must inspect it without
+  // re-creating on every workbench change (e.g. surfacing a refused conversion).
+  const workbenchStateRef = useRef(workbenchState);
+  workbenchStateRef.current = workbenchState;
+  // Verified commit for a workbench mutation: applied optimistically, then
+  // confirmed against the server. A definitive refusal (e.g. a 400) rolls the
+  // change back and surfaces an actionable error; a genuine transport/offline
+  // failure retains the change and resends it on reconnect.
+  const commitWorkbenchState = useCallback((
     updater: (current: WorkbenchState) => WorkbenchState,
-  ) => {
-    void updateSidebarState((current) => {
+  ): Promise<void> => {
+    const result = commitSidebarState((current) => {
       const next = updater(current.workbench);
       return next === current.workbench ? current : { ...current, workbench: next };
     });
-  }, [updateSidebarState]);
+    void result.catch((error: unknown) => {
+      // A definitive refusal (4xx) and a terminal failure (bounded 5xx retries
+      // exhausted) both mean the change was not saved: surface an actionable
+      // error. A transient/transport failure is retried (or resent on reconnect)
+      // and is not surfaced here.
+      if (!isPermanentSaveRefusal(error) && !isTerminalSaveFailure(error)) return;
+      showToast({
+        message: t("workbench.topicGroup.changeFailed", { defaultValue: "Change failed" }),
+        detail: error instanceof Error && error.message ? error.message : undefined,
+        tone: "error",
+      });
+    });
+    return result;
+  }, [commitSidebarState, showToast, t]);
   const lastActivePaneByTabRef = useRef(new Map<string, string>());
   const [creatingPane, setCreatingPane] = useState(false);
   const [deletingKeys, setDeletingKeys] = useState<Set<string>>(() => new Set());
@@ -858,14 +884,12 @@ function Shell({
   useEffect(() => {
     if (!sessionsLoaded || sidebarStateLoading) return;
     const validKeys = new Set(sessions.map((session) => session.key));
-    updateWorkbenchState((current) => {
-      return reconcileWorkbench(current, validKeys);
-    });
+    void commitWorkbenchState((current) => reconcileWorkbench(current, validKeys));
   }, [
     sessionsLoaded,
     sidebarStateLoading,
     sessions,
-    updateWorkbenchState,
+    commitWorkbenchState,
   ]);
 
   useEffect(() => {
@@ -1232,11 +1256,11 @@ function Shell({
 
   const onConfirmTabRename = useCallback((title: string) => {
     if (!pendingTabRename) return;
-    updateWorkbenchState((current) => (
+    void commitWorkbenchState((current) => (
       renameWorkbenchTab(current, pendingTabRename.key, title)
     ));
     setPendingTabRename(null);
-  }, [pendingTabRename, updateWorkbenchState]);
+  }, [pendingTabRename, commitWorkbenchState]);
 
   const onToggleGroup = useCallback(
     (groupId: string) => {
@@ -1415,7 +1439,9 @@ function Shell({
       const chatId = await createChat(scope);
       const paneKey = `websocket:${chatId}`;
       pendingCreatedSessionKeyRef.current = paneKey;
-      updateWorkbenchState((current) => addWorkbenchPane(current, activeKey, paneKey));
+      // Verified commit: a definitive refusal rolls the group back (the new topic
+      // remains a standalone) and surfaces an error; no duplicate is created.
+      void commitWorkbenchState((current) => addWorkbenchPane(current, activeKey, paneKey));
       navigate({
         view: "chat",
         activeKey: paneKey,
@@ -1441,11 +1467,106 @@ function Shell({
     activeTabKey,
     activeTabState,
     activeWorkspaceScope,
+    commitWorkbenchState,
     createChat,
     creatingPane,
     navigate,
     t,
-    updateWorkbenchState,
+  ]);
+
+  const onNewTopicInGroup = useCallback(async () => {
+    const tabKey = activeTabKey;
+    if (
+      !tabKey
+      || activeTabState?.mode !== "folder"
+      || !activeKey
+      || !activeSession
+      || creatingPane
+      || temporarySessionsRef.current[activeKey]
+    ) return;
+    setMobileSidebarOpen(false);
+    setSessionSearchOpen(false);
+    setCreatingPane(true);
+    try {
+      const scope = activeWorkspaceScope;
+      const chatId = await createChat(scope);
+      const paneKey = `websocket:${chatId}`;
+      pendingCreatedSessionKeyRef.current = paneKey;
+      // Create the topic once, then attach it to the active folder (the active
+      // member belongs to it; folders have no membership cap). Verified commit: a
+      // definitive refusal rolls the folder back, leaving the new topic as a
+      // standalone (never duplicated or lost) and surfacing an error.
+      void commitWorkbenchState((current) => addWorkbenchPane(current, activeKey, paneKey));
+      navigate({
+        view: "chat",
+        activeKey: paneKey,
+        settingsSection: "overview",
+      });
+      if (scope) {
+        setWorkspaceOverrides((current) => ({
+          ...current,
+          [chatId]: normalizeWorkspaceScope(scope),
+        }));
+      }
+    } catch (error) {
+      console.error("Failed to create topic in group", error);
+      if (error instanceof Error && error.message.startsWith("workspace_scope_rejected:")) {
+        setWorkspaceError(t("errors.workspaceScopeRejected.body"));
+      }
+    } finally {
+      setCreatingPane(false);
+    }
+  }, [
+    activeKey,
+    activeSession,
+    activeTabKey,
+    activeTabState,
+    activeWorkspaceScope,
+    commitWorkbenchState,
+    createChat,
+    creatingPane,
+    navigate,
+    t,
+  ]);
+
+  // Mobile group-menu "New topic in group": create a topic and attach it to the
+  // named folder (anchor = the folder's first member; folders have no cap).
+  const onNewTopicInGroupByTabKey = useCallback(async (tabKey: string) => {
+    const tab = workbenchState.tabs[tabKey];
+    if (!tab || tab.mode !== "folder" || tab.paneKeys.length === 0 || creatingPane) return;
+    const anchorKey = tab.paneKeys[0];
+    setMobileSidebarOpen(false);
+    setSessionSearchOpen(false);
+    setCreatingPane(true);
+    try {
+      const scope = activeWorkspaceScope;
+      const chatId = await createChat(scope);
+      const paneKey = `websocket:${chatId}`;
+      pendingCreatedSessionKeyRef.current = paneKey;
+      void commitWorkbenchState((current) => addWorkbenchPane(current, anchorKey, paneKey));
+      navigate({ view: "chat", activeKey: paneKey, settingsSection: "overview" });
+      if (scope) {
+        setWorkspaceOverrides((current) => ({
+          ...current,
+          [chatId]: normalizeWorkspaceScope(scope),
+        }));
+      }
+    } catch (error) {
+      console.error("Failed to create topic in group", error);
+      if (error instanceof Error && error.message.startsWith("workspace_scope_rejected:")) {
+        setWorkspaceError(t("errors.workspaceScopeRejected.body"));
+      }
+    } finally {
+      setCreatingPane(false);
+    }
+  }, [
+    workbenchState,
+    activeWorkspaceScope,
+    commitWorkbenchState,
+    createChat,
+    creatingPane,
+    navigate,
+    t,
   ]);
 
   const onSelectSearchResult = useCallback(
@@ -1922,9 +2043,19 @@ function Shell({
     : activeSession
     ? titleForSession(activeSession)
     : t("app.brand");
+  const activeTabIsFolder = activeTabState?.mode === "folder";
   const workbenchPaneSessions = useMemo(() => {
     if (!activeTabState) return [];
     const byKey = new Map(topicSessions.map((session) => [session.key, session]));
+    // A topic folder projects only its selected member into the ordinary
+    // full-width thread view; it never mounts the other members as panes.
+    if (activeTabState.mode === "folder") {
+      const activeMember = activeKey && activeTabState.paneKeys.includes(activeKey)
+        ? activeKey
+        : activeTabState.paneKeys[0];
+      const session = activeMember ? byKey.get(activeMember) : undefined;
+      return session ? [session] : [];
+    }
     const sortedPaneKeys = activeTabKey
       ? orderedWorkbenchTabsByKey.get(activeTabKey)?.paneKeys ?? activeTabState.paneKeys
       : activeTabState.paneKeys;
@@ -1935,7 +2066,7 @@ function Shell({
     return paneKeys
       .map((key) => byKey.get(key))
       .filter((session): session is ChatSummary => session !== undefined);
-  }, [activeTabKey, activeTabState, orderedWorkbenchTabsByKey, topicSessions]);
+  }, [activeKey, activeTabKey, activeTabState, orderedWorkbenchTabsByKey, topicSessions]);
   const paneChromeEnabled = Boolean(
     activeKey && activeSession && !temporaryChatActive && activeTabState,
   );
@@ -1987,15 +2118,16 @@ function Shell({
           handle: session.handle,
           projectLocked: session.projectLocked !== false,
         }));
-      return [presentation.rowKey, {
-        tabKey: orderedTab.tabKey,
-        title: presentation.title,
-        activePaneKey: activeKey && orderedTab.paneKeys.includes(activeKey)
-          ? activeKey
-          : orderedTab.paneKeys[0],
-        visible: orderedTab.tab.explicit || orderedTab.paneKeys.length > 1,
-        panes,
-      }];
+       return [presentation.rowKey, {
+         tabKey: orderedTab.tabKey,
+         title: presentation.title,
+         activePaneKey: activeKey && orderedTab.paneKeys.includes(activeKey)
+           ? activeKey
+           : orderedTab.paneKeys[0],
+         visible: orderedTab.tab.explicit || orderedTab.paneKeys.length > 1,
+         mode: orderedTab.tab.mode ?? "side-by-side",
+         panes,
+       }];
     }));
   }, [
     activeKey,
@@ -2004,7 +2136,9 @@ function Shell({
     titleForSession,
   ]);
   const activePaneLimitReached = Boolean(
-    activeTabState && activeTabState.paneKeys.length >= MAX_WORKBENCH_PANES,
+    activeTabState
+    && activeTabState.mode !== "folder"
+    && activeTabState.paneKeys.length >= MAX_WORKBENCH_PANES,
   );
 
   const onActivateWorkbenchPane = useCallback((paneKey: string) => {
@@ -2038,31 +2172,60 @@ function Shell({
   }, [onSelectChat]);
 
   const onDetachWorkbenchPane = useCallback((tabKey: string, paneKey: string) => {
-    updateWorkbenchState((current) => detachWorkbenchPane(current, tabKey, paneKey));
-  }, [updateWorkbenchState]);
+    void commitWorkbenchState((current) => detachWorkbenchPane(current, tabKey, paneKey));
+  }, [commitWorkbenchState]);
 
   const onCreateWorkbenchTab = useCallback((paneKey: string) => {
-    updateWorkbenchState((current) => createWorkbenchTab(current, paneKey));
-  }, [updateWorkbenchState]);
+    void commitWorkbenchState((current) => createWorkbenchTab(current, paneKey));
+  }, [commitWorkbenchState]);
 
   const onDissolveWorkbenchTab = useCallback((tabKey: string) => {
-    updateWorkbenchState((current) => dissolveWorkbenchTab(current, tabKey));
-  }, [updateWorkbenchState]);
+    void commitWorkbenchState((current) => dissolveWorkbenchTab(current, tabKey));
+  }, [commitWorkbenchState]);
 
   const onAttachWorkbenchPane = useCallback((
     paneKey: string,
     tabKey: string,
   ) => {
-    updateWorkbenchState((current) => {
+    void commitWorkbenchState((current) => {
       const target = workbenchTab(current, tabKey);
       if (
         !target
         || (!target.explicit && target.paneKeys.length < 2)
-        || (!target.paneKeys.includes(paneKey) && target.paneKeys.length >= MAX_WORKBENCH_PANES)
+        || (!isFolderGroup(target)
+          && !target.paneKeys.includes(paneKey)
+          && target.paneKeys.length >= MAX_WORKBENCH_PANES)
       ) return current;
       return attachWorkbenchPane(current, tabKey, paneKey);
     });
-  }, [updateWorkbenchState]);
+  }, [commitWorkbenchState]);
+
+  const onCreateFolderGroup = useCallback((paneKey: string) => {
+    void commitWorkbenchState((current) => createFolderGroup(current, paneKey));
+  }, [commitWorkbenchState]);
+
+  const onSetWorkbenchTabMode = useCallback((tabKey: string, mode: WorkbenchTabMode) => {
+    // Surface a refused conversion (a >4 topic folder → side-by-side would
+    // truncate members on normalization) instead of reporting a false success:
+    // setWorkbenchTabMode would return the state unchanged, so the commit is a
+    // no-op that resolves without doing anything.
+    const tab = workbenchStateRef.current.tabs[tabKey];
+    if (
+      mode === "side-by-side"
+      && tab
+      && tab.mode !== "side-by-side"
+      && tab.paneKeys.length > MAX_WORKBENCH_PANES
+    ) {
+      showToast({
+        message: t("workbench.topicGroup.cannotConvertToSideBySide", {
+          defaultValue: "This group has more topics than fit side-by-side. Remove some first.",
+        }),
+        tone: "error",
+      });
+      return;
+    }
+    void commitWorkbenchState((current) => setWorkbenchTabMode(current, tabKey, mode));
+  }, [commitWorkbenchState, showToast, t]);
 
   useEffect(() => {
     if (!localActive) return;
@@ -2133,10 +2296,17 @@ function Shell({
     onRequestRenameTab,
     paneGroups: sidebarPaneGroups,
     onSelectPane: onSelectSidebarPane,
+    // Creating a new multi-pane tab stays desktop-only, but folder
+    // organization (create group / move / remove / dissolve / mode switch) is
+    // offered on mobile too so users can organize folders from the group menu
+    // without the workbench gaining panes (the mobile workbench stays single-pane).
     onCreateTab: mobileWorkbench ? undefined : onCreateWorkbenchTab,
-    onDetachPane: mobileWorkbench ? undefined : onDetachWorkbenchPane,
-    onDissolveTab: mobileWorkbench ? undefined : onDissolveWorkbenchTab,
-    onAttachPane: mobileWorkbench ? undefined : onAttachWorkbenchPane,
+    onDetachPane: onDetachWorkbenchPane,
+    onDissolveTab: onDissolveWorkbenchTab,
+    onAttachPane: onAttachWorkbenchPane,
+    onCreateFolderGroup: onCreateFolderGroup,
+    onSetTabMode: onSetWorkbenchTabMode,
+    onNewTopicInGroup: onNewTopicInGroupByTabKey,
     onToggleGroup,
     onRequestRenameProject,
     onNewChatInProject,
@@ -2335,7 +2505,10 @@ function Shell({
                     layout={renderedWorkbenchLayout}
                     splitRatios={renderedWorkbenchSplitRatios}
                     chrome={paneChromeEnabled}
-                    showLayoutControl={activeTabVisible}
+                    showLayoutControl={activeTabVisible && !activeTabIsFolder}
+                    showAddPane={!activeTabIsFolder}
+                    onNewTopicInGroup={activeTabIsFolder ? onNewTopicInGroup : undefined}
+                    newTopicDisabled={creatingPane}
                     addPaneDisabled={creatingPane || activePaneLimitReached}
                     addPaneDisabledLabel={activePaneLimitReached
                       ? t("workbench.paneLimit", {
@@ -2346,19 +2519,19 @@ function Shell({
                     onAddPane={onAddPane}
                     onLayoutChange={(layout) => {
                       if (!activeTabKey) return;
-                      updateWorkbenchState((current) => (
+                      void commitWorkbenchState((current) => (
                         setWorkbenchLayout(current, activeTabKey, layout)
                       ));
                     }}
                     onPaneOrderChange={(paneKeys) => {
                       if (!activeTabKey) return;
-                      updateWorkbenchState((current) => (
+                      void commitWorkbenchState((current) => (
                         setWorkbenchPaneLayoutOrder(current, activeTabKey, paneKeys)
                       ));
                     }}
                     onSplitRatiosChange={(splitRatios) => {
                       if (!activeTabKey) return;
-                      updateWorkbenchState((current) => (
+                      void commitWorkbenchState((current) => (
                         setWorkbenchSplitRatios(current, activeTabKey, splitRatios)
                       ));
                     }}

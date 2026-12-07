@@ -581,6 +581,9 @@ export interface WorkspacesPayload {
 export type SidebarDensity = "comfortable" | "compact";
 export type SidebarSortMode = "updated_desc" | "created_desc" | "title_asc" | "manual";
 export type WorkbenchLayout = "columns" | "rows" | "grid" | "bsp" | "main-stack";
+// A group is either a side-by-side pane group (at most four panes) or a
+// topic-folder, whose ordered membership may exceed the pane limit.
+export type WorkbenchTabMode = "side-by-side" | "folder";
 
 export interface WorkbenchTabState {
   explicit: boolean;
@@ -589,10 +592,14 @@ export interface WorkbenchTabState {
   layoutPaneKeys: string[];
   layout: WorkbenchLayout;
   splitRatios: number[];
+  // Version-1 groups carry no mode and read as side-by-side.
+  mode?: WorkbenchTabMode;
 }
 
 export interface WorkbenchState {
-  version: 1;
+  // Version 1 predates Topic Groups; version 2 is the capability-checked
+  // schema that can represent folder membership beyond four panes.
+  version: 1 | 2;
   tabs: Record<string, WorkbenchTabState>;
 }
 
@@ -612,9 +619,25 @@ export interface SidebarStatePayload {
   tags_by_key: Record<string, string[]>;
   collapsed_groups: Record<string, boolean>;
   workbench: WorkbenchState;
+  // Monotonic server-side workbench revision: the client bases a workbench
+  // edit on this (sent back as base_workbench_revision) so a stale write is
+  // rejected (409) instead of overwriting a concurrent group change. Optional
+  // for backward compatibility (an old server omits it; treated as 0).
+  workbench_revision?: number;
   view: SidebarViewState;
   updated_at?: string | null;
 }
+
+// A sidebar-state write over the wire. The workbench is optional: a
+// preference-only write (pin, archive, rename, ...) omits it so the server
+// preserves the durable workbench and the write cannot clobber a group change
+// made by another client (while offline or while this client's workbench is
+// stale). A workbench write carries the (capable, version-2) workbench. An
+// absent workbench serializes to no `workbench` key, which the server treats
+// as "keep the saved workbench".
+export type SidebarStateWrite = Omit<SidebarStatePayload, "workbench"> & {
+  workbench?: WorkbenchState;
+};
 
 export interface BootstrapResponse {
   terminal?: {

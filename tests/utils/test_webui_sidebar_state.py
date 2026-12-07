@@ -10,11 +10,13 @@ import pytest
 import nanobot.webui.sidebar_state as sidebar_state
 from nanobot.session.manager import Session, SessionManager
 from nanobot.webui.sidebar_state import (
+    StaleWorkbenchError,
     WebUISidebarState,
     default_webui_sidebar_state,
     read_webui_sidebar_state,
     webui_sidebar_state_path,
     write_webui_sidebar_state,
+    write_webui_sidebar_preferences,
 )
 
 
@@ -150,7 +152,7 @@ def test_sidebar_state_requires_supported_workbench_version(tmp_path, monkeypatc
     state = write_webui_sidebar_state(
         {
             "workbench": {
-                "version": 2,
+                "version": 3,
                 "tabs": {
                     "tab:websocket:a": {
                         "explicit": True,
@@ -162,6 +164,290 @@ def test_sidebar_state_requires_supported_workbench_version(tmp_path, monkeypatc
     )
 
     assert state["workbench"] == {"version": 1, "tabs": {}}
+
+
+def test_sidebar_state_accepts_capable_workbench_version(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("nanobot.config.paths.get_data_dir", lambda: tmp_path)
+
+    state = write_webui_sidebar_state(
+        {
+            "workbench": {
+                "version": 2,
+                "tabs": {
+                    "tab:websocket:a": {
+                        "mode": "side-by-side",
+                        "explicit": True,
+                        "paneKeys": ["websocket:a", "websocket:b"],
+                    }
+                },
+            }
+        }
+    )
+
+    assert state["workbench"] == {
+        "version": 2,
+        "tabs": {
+            "tab:websocket:a": {
+                "explicit": True,
+                "title": None,
+                "mode": "side-by-side",
+                "paneKeys": ["websocket:a", "websocket:b"],
+                "layoutPaneKeys": ["websocket:a", "websocket:b"],
+                "layout": "columns",
+                "splitRatios": [],
+            }
+        },
+    }
+
+
+def _seed_durable(tmp_path, monkeypatch, workbench: dict[str, object]) -> None:
+    """Persist a durable sidebar state (via the plain write) so the preference
+    write path below compares against it."""
+    monkeypatch.setattr("nanobot.config.paths.get_data_dir", lambda: tmp_path)
+    write_webui_sidebar_state({"workbench": workbench})
+
+
+def test_legacy_v1_write_rejected_when_durable_is_v2_even_without_folders(
+    tmp_path, monkeypatch
+) -> None:
+    # The regression: a version-2 state whose last folder was converted/dissolved
+    # (so no folder remains, only a side-by-side group) is still a version-2
+    # state. An explicit legacy version-1 full replacement (empty tabs) must be
+    # rejected, not silently downgrade/erase the workbench.
+    _seed_durable(tmp_path, monkeypatch, {
+        "version": 2,
+        "tabs": {
+            "tab:websocket:a": {
+                "mode": "side-by-side",
+                "explicit": True,
+                "paneKeys": ["websocket:a", "websocket:b"],
+            },
+        },
+    })
+    with pytest.raises(sidebar_state.SidebarStateError):
+        sidebar_state.write_webui_sidebar_preferences(
+            {"workbench": {"version": 1, "tabs": {}}}
+        )
+    # The durable version-2 workbench is preserved on disk.
+    assert read_webui_sidebar_state()["workbench"]["version"] == 2
+    assert "tab:websocket:a" in read_webui_sidebar_state()["workbench"]["tabs"]
+
+
+def test_preference_only_update_preserves_v2_workbench(
+    tmp_path, monkeypatch
+) -> None:
+    # A preference-only update (no workbench field) keeps the durable version-2
+    # workbench and applies the preference change.
+    _seed_durable(tmp_path, monkeypatch, {
+        "version": 2,
+        "tabs": {
+            "tab:websocket:a": {
+                "mode": "folder",
+                "explicit": True,
+                "paneKeys": ["websocket:a", "websocket:b", "websocket:c"],
+            },
+        },
+    })
+    saved = sidebar_state.write_webui_sidebar_preferences(
+        {"view": {"density": "compact"}}
+    )
+    assert saved["view"]["density"] == "compact"
+    assert saved["workbench"]["version"] == 2
+    assert saved["workbench"]["tabs"]["tab:websocket:a"]["mode"] == "folder"
+
+
+def test_legacy_v1_write_with_raw_archived_keys_rejected(
+    tmp_path, monkeypatch
+) -> None:
+    # An explicit legacy full replacement that also carries a raw legacy
+    # archived_keys field is still rejected once the durable workbench is v2.
+    _seed_durable(tmp_path, monkeypatch, {
+        "version": 2,
+        "tabs": {
+            "tab:websocket:a": {
+                "mode": "side-by-side",
+                "explicit": True,
+                "paneKeys": ["websocket:a", "websocket:b"],
+            },
+        },
+    })
+    with pytest.raises(sidebar_state.SidebarStateError):
+        sidebar_state.write_webui_sidebar_preferences({
+            "workbench": {"version": 1, "tabs": {}},
+            "archived_keys": ["websocket:old"],
+        })
+    assert read_webui_sidebar_state()["workbench"]["version"] == 2
+
+
+def test_capable_v2_write_accepted_after_durable_v2(
+    tmp_path, monkeypatch
+) -> None:
+    # A capable (version-2) full replacement is accepted once the durable
+    # workbench is version-2, replacing the groups as intended.
+    _seed_durable(tmp_path, monkeypatch, {
+        "version": 2,
+        "tabs": {
+            "tab:websocket:a": {
+                "mode": "side-by-side",
+                "explicit": True,
+                "paneKeys": ["websocket:a", "websocket:b"],
+            },
+        },
+    })
+    saved = sidebar_state.write_webui_sidebar_preferences({
+        "workbench": {
+            "version": 2,
+            "tabs": {
+                "tab:websocket:a": {
+                    "mode": "folder",
+                    "explicit": True,
+                    "paneKeys": ["websocket:a", "websocket:b"],
+                },
+            },
+        },
+    })
+    assert saved["workbench"]["version"] == 2
+    assert saved["workbench"]["tabs"]["tab:websocket:a"]["mode"] == "folder"
+
+
+def test_folder_keeps_full_membership_and_layout_order(tmp_path, monkeypatch) -> None:
+    # A topic folder with six members in a specific layout order: the server
+    # preserves the full membership AND the retained layout order (no arbitrary
+    # four-item truncation), while a side-by-side group is still capped at four.
+    members = ["websocket:a", "websocket:b", "websocket:c", "websocket:d",
+               "websocket:e", "websocket:f"]
+    layout = ["websocket:c", "websocket:a", "websocket:f",
+              "websocket:b", "websocket:d", "websocket:e"]
+    saved = write_webui_sidebar_state({
+        "workbench": {
+            "version": 2,
+            "tabs": {
+                "tab:folder": {
+                    "mode": "folder",
+                    "explicit": True,
+                    "paneKeys": members,
+                    "layoutPaneKeys": layout,
+                },
+                "tab:group": {
+                    "mode": "side-by-side",
+                    "explicit": True,
+                    "paneKeys": ["websocket:g1", "websocket:g2", "websocket:g3",
+                                 "websocket:g4", "websocket:g5"],
+                },
+            },
+        },
+    })
+    folder = saved["workbench"]["tabs"]["tab:folder"]
+    assert folder["paneKeys"] == members
+    assert folder["layoutPaneKeys"] == layout
+    group = saved["workbench"]["tabs"]["tab:group"]
+    assert group["paneKeys"] == ["websocket:g1", "websocket:g2", "websocket:g3", "websocket:g4"]
+    assert group["layoutPaneKeys"] == ["websocket:g1", "websocket:g2", "websocket:g3", "websocket:g4"]
+
+
+def _capable_folder(pane_keys: list[str]) -> dict[str, object]:
+    return {
+        "version": 2,
+        "tabs": {
+            "tab:group": {
+                "mode": "folder",
+                "explicit": True,
+                "paneKeys": pane_keys,
+            },
+        },
+    }
+
+
+def test_workbench_write_bumps_revision_only_on_change(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("nanobot.config.paths.get_data_dir", lambda: tmp_path)
+    _seed_durable(tmp_path, monkeypatch, _capable_folder(["websocket:a", "websocket:b"]))
+    base = read_webui_sidebar_state()["workbench_revision"]
+    # A real workbench edit (adding a member) advances the revision.
+    saved = write_webui_sidebar_preferences(
+        {"workbench": _capable_folder(["websocket:a", "websocket:b", "websocket:c"])},
+        base_workbench_revision=base,
+    )
+    assert saved["workbench_revision"] == base + 1
+    assert saved["workbench"]["tabs"]["tab:group"]["paneKeys"] == [
+        "websocket:a", "websocket:b", "websocket:c",
+    ]
+    # A preference-only update that carries the unchanged workbench keeps it.
+    same = write_webui_sidebar_preferences(
+        {"view": {"density": "compact"}, "workbench": saved["workbench"]},
+    )
+    assert same["workbench_revision"] == base + 1
+
+
+def test_stale_workbench_write_rejected_as_conflict(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("nanobot.config.paths.get_data_dir", lambda: tmp_path)
+    _seed_durable(tmp_path, monkeypatch, _capable_folder(["websocket:a", "websocket:b"]))
+    base = read_webui_sidebar_state()["workbench_revision"]
+    # The durable workbench advanced (another client saved) past this client's base.
+    write_webui_sidebar_preferences(
+        {"workbench": _capable_folder(["websocket:a", "websocket:c"])},
+        base_workbench_revision=base,
+    )
+    # A second edit still based on the old base is a stale-base conflict (409).
+    with pytest.raises(StaleWorkbenchError):
+        write_webui_sidebar_preferences(
+            {"workbench": _capable_folder(["websocket:a", "websocket:b"])},
+            base_workbench_revision=base,
+        )
+    # The durable workbench keeps the first (newer) edit; the stale one is dropped.
+    assert read_webui_sidebar_state()["workbench"]["tabs"]["tab:group"]["paneKeys"] == [
+        "websocket:a", "websocket:c",
+    ]
+
+
+def test_two_clients_compatible_edits_same_base_no_overwrite(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("nanobot.config.paths.get_data_dir", lambda: tmp_path)
+    # Both clients start from the same durable base.
+    _seed_durable(tmp_path, monkeypatch, _capable_folder(["websocket:a"]))
+    base = read_webui_sidebar_state()["workbench_revision"]
+    # Client A adds member b; its edit is accepted and advances the revision.
+    a = write_webui_sidebar_preferences(
+        {"workbench": _capable_folder(["websocket:a", "websocket:b"])},
+        base_workbench_revision=base,
+    )
+    # Client B (still based on the same old base) adds member c. Its edit is
+    # rejected as a stale-base conflict rather than overwriting A's membership.
+    with pytest.raises(StaleWorkbenchError):
+        write_webui_sidebar_preferences(
+            {"workbench": _capable_folder(["websocket:a", "websocket:c"])},
+            base_workbench_revision=base,
+        )
+    # Durable reload: A's membership is preserved (no overwrite); B's edit is
+    # not applied. B rebases onto A's revision and re-sends to add c on top.
+    reloaded = read_webui_sidebar_state()
+    assert reloaded["workbench"]["tabs"]["tab:group"]["paneKeys"] == [
+        "websocket:a", "websocket:b",
+    ]
+    assert reloaded["workbench_revision"] == base + 1
+    rebased = write_webui_sidebar_preferences(
+        {"workbench": _capable_folder(["websocket:a", "websocket:b", "websocket:c"])},
+        base_workbench_revision=reloaded["workbench_revision"],
+    )
+    assert rebased["workbench"]["tabs"]["tab:group"]["paneKeys"] == [
+        "websocket:a", "websocket:b", "websocket:c",
+    ]
+    assert rebased["workbench_revision"] == base + 2
+
+
+def test_workbench_write_without_base_revision_is_allowed(tmp_path, monkeypatch) -> None:
+    """An old client (no base revision) is not conflict-checked; it still
+    advances the revision, so a fresh capable client detects it went stale."""
+    monkeypatch.setattr("nanobot.config.paths.get_data_dir", lambda: tmp_path)
+    _seed_durable(tmp_path, monkeypatch, _capable_folder(["websocket:a"]))
+    base = read_webui_sidebar_state()["workbench_revision"]
+    # An old client (no base_workbench_revision) writes a new membership.
+    old = write_webui_sidebar_preferences({"workbench": _capable_folder(["websocket:b"])})
+    assert old["workbench_revision"] == base + 1
+    # A capable client still based on the old base now sees a stale conflict.
+    with pytest.raises(StaleWorkbenchError):
+        write_webui_sidebar_preferences(
+            {"workbench": _capable_folder(["websocket:a", "websocket:c"])},
+            base_workbench_revision=base,
+        )
 
 
 def test_sidebar_state_serializes_concurrent_writes(monkeypatch) -> None:
@@ -380,10 +666,10 @@ async def test_failed_archive_read_drains_preference_write_before_releasing_admi
     entered, release = threading.Event(), threading.Event()
     original = sidebar_state.write_webui_sidebar_preferences
 
-    def paused_write(raw):
+    def paused_write(raw, base_workbench_revision=None):
         entered.set()
         assert release.wait(10)
-        return original(raw)
+        return original(raw, base_workbench_revision)
 
     async def reject_read():
         raise SessionOperationQueueFullError("session operation queue is full")

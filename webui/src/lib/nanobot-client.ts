@@ -11,6 +11,7 @@ import type {
   SessionMention,
   SessionModelOptions,
   SidebarStatePayload,
+  SidebarStateWrite,
   GoalStateWsPayload,
   WorkspaceScopePayload,
 } from "./types";
@@ -1007,8 +1008,14 @@ export class NanobotClient {
     });
   }
 
-  setSidebarState(state: SidebarStatePayload): Promise<SidebarStatePayload> {
-    return this.requestMutation<SidebarStatePayload>("sidebar.update", { state });
+  setSidebarState(
+    state: SidebarStateWrite,
+    baseWorkbenchRevision?: number,
+  ): Promise<SidebarStatePayload> {
+    return this.requestMutation<SidebarStatePayload>("sidebar.update", {
+      state,
+      base_workbench_revision: baseWorkbenchRevision,
+    });
   }
 
 

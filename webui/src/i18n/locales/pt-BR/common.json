@@ -2581,6 +2581,23 @@
       "grid": "Grade",
       "bsp": "BSP",
       "main-stack": "Principal e pilha"
+    },
+    "topicGroup": {
+      "aria": "Grupo de tópicos: {{title}}",
+      "collapse": "Recolher grupo de tópicos {{title}}",
+      "expand": "Expandir grupo de tópicos {{title}}",
+      "memberCount_one": "{{count}} tópico",
+      "memberCount_other": "{{count}} tópicos",
+      "create": "Criar grupo de tópicos",
+      "newTopic": "Novo tópico no grupo",
+      "groupMode": "Modo do grupo",
+      "sideBySide": "Lado a lado",
+      "topicFolder": "Pasta de tópicos",
+      "moveOutToConvert_one": "Mova {{count}} tópico para alternar para lado a lado (máximo 4).",
+      "moveOutToConvert_other": "Mova {{count}} tópicos para alternar para lado a lado (máximo 4).",
+      "removeFromGroup": "Remover do grupo",
+      "ungroup": "Excluir grupo de tópicos",
+      "changeFailed": "Não foi possível aplicar a alteração"
     }
   },
   "toast": {

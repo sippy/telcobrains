@@ -9,12 +9,15 @@ import { useSessions } from "@/hooks/useSessions";
 import { TOAST_ACTION_MS } from "@/components/ui/toast";
 import type { NanobotClientOptions, RunState } from "@/lib/nanobot-client";
 import { activateReloadCache, clearReloadCache, writeReloadCache } from "@/lib/reload-cache";
+import { SESSION_DRAG_TYPE } from "@/lib/session-drag";
 import type {
   ChatSummary,
   ConnectionStatus,
   SessionAutomationJob,
   SidebarStatePayload,
+  SidebarStateWrite,
   WorkspaceScopePayload,
+  WorkbenchState,
 } from "@/lib/types";
 
 (window as unknown as HappyWindow).happyDOM.settings.disableIframePageLoading = true;
@@ -49,6 +52,9 @@ const sidebarStateUpdateHandlers = new Set<(state: SidebarStatePayload) => void>
 const pairingChangeHandlers = new Set<() => void>();
 const readyHandlers = new Set<() => void>();
 let mockSessions: ChatSummary[] = [];
+// The last sidebar state handed to the mock, so a test can inspect the
+// persisted contract a second client would reload.
+let persistedSidebarState: SidebarStatePayload | null = null;
 
 async function clickDeleteAction(action: HTMLElement) {
   fireEvent.click(action);
@@ -337,11 +343,22 @@ import { mockBrowserFocus } from "./browser-focus";
 
 const defaultUseSessions = vi.mocked(useSessions).getMockImplementation()!;
 
+// Mirror the server's workbench preservation for the shared client mock: a write
+// that carries a workbench becomes the new durable workbench on confirmation; a
+// write that omits it (a preference-only write) keeps the current durable
+// workbench, and the canonical response always includes it. Tests seed it from
+// the loaded state via seedDurableWorkbench.
+let durableWorkbench: WorkbenchState | undefined;
+function seedDurableWorkbench(wb: WorkbenchState) {
+  durableWorkbench = wb;
+}
+
 describe("App layout", () => {
   let restoreBrowserFocus: (() => void) | undefined;
   beforeEach(async () => {
     await i18n.changeLanguage("en");
     mockSessions = [];
+    durableWorkbench = undefined;
     vi.mocked(useSessions).mockImplementation(defaultUseSessions);
     clearReloadCache();
     connectSpy.mockClear();
@@ -354,7 +371,10 @@ describe("App layout", () => {
     toggleThemeSpy.mockReset();
     attachSpy.mockReset();
     setSidebarStateSpy.mockReset().mockImplementation(
-      async (state: SidebarStatePayload) => state,
+      async (state: SidebarStateWrite) => {
+        if (state.workbench) durableWorkbench = state.workbench;
+        return { ...state, workbench: state.workbench ?? durableWorkbench };
+      },
     );
     requestMutationSpy.mockReset();
     discardTemporaryChatSpy.mockReset();
@@ -3177,7 +3197,7 @@ describe("App layout", () => {
       activateReloadCache("ws://test");
       writeReloadCache("sessions", sessions.slice(0, 1));
     }
-    const saved = {
+    const saved: SidebarStatePayload = {
       schema_version: 1,
       pinned_keys: ["websocket:chat-b", "websocket:deleted"],
       archived_keys: ["websocket:deleted"],
@@ -3233,41 +3253,65 @@ describe("App layout", () => {
     expect(within(sidebar).queryByText("Loading…")).not.toBeInTheDocument();
     expect(setSidebarStateSpy).not.toHaveBeenCalled();
     expect(JSON.parse(localStorage.getItem(markersKey)!)).toEqual(["chat-b", "deleted"]);
+    // The loaded sidebar state is the server's durable workbench: seed the mock's
+    // preserved workbench from it so preference-only writes cannot clobber it.
+    seedDurableWorkbench(saved.workbench);
 
     // A successful full list can authorize removal; the failed read and cache cannot.
     sessionsFail = false;
     act(() => sessionUpdateHandlers.forEach((handler) => handler("chat-a")));
     await within(sidebar).findByRole("button", { name: "Group: Saved group" });
     expect(await within(sidebar).findByRole("button", { name: "Saved B" })).toBeInTheDocument();
-    await waitFor(() => expect(setSidebarStateSpy).toHaveBeenLastCalledWith({
-      ...saved,
-      view: expect.objectContaining(saved.view),
-      pinned_keys: ["websocket:chat-b"],
-      archived_keys: [],
-      session_order: ["websocket:chat-a", "websocket:chat-b"],
-      title_overrides: { "websocket:chat-a": "Saved A", "websocket:chat-b": "Saved B" },
-      tags_by_key: { "websocket:chat-b": ["important"] },
+    // The workbench reconcile is a commit: the first capable save migrates the
+    // legacy version-1 group to the version-2 schema (explicit mode) and drops
+    // the deleted pane.
+    await waitFor(() => expect(setSidebarStateSpy).toHaveBeenCalledWith(expect.objectContaining({
       workbench: {
-        version: 1,
+        version: 2,
         tabs: {
           "tab:saved": {
             ...saved.workbench.tabs["tab:saved"],
+            mode: "side-by-side",
             paneKeys: ["websocket:chat-a", "websocket:chat-b"],
             layoutPaneKeys: ["websocket:chat-b", "websocket:chat-a"],
-            splitRatios: [],
-          },
-        },
-      },
-    }));
+             splitRatios: [],
+           },
+         },
+       },
+    }), expect.anything()));
+    // The metadata update is a preference-only write: it carries the updated
+    // metadata but omits the workbench on the wire (the server preserves the
+    // durable workbench), so it cannot clobber the reconciled group.
+    await waitFor(() => {
+      const writes = setSidebarStateSpy.mock.calls.map((c) => c[0]) as Array<Record<string, unknown>>;
+      const preferenceWrites = writes.filter((s) => !("workbench" in s));
+      const preferenceWrite = preferenceWrites[preferenceWrites.length - 1];
+      expect(preferenceWrite).toMatchObject({
+        pinned_keys: ["websocket:chat-b"],
+        archived_keys: [],
+        session_order: ["websocket:chat-a", "websocket:chat-b"],
+        title_overrides: { "websocket:chat-a": "Saved A", "websocket:chat-b": "Saved B" },
+        tags_by_key: { "websocket:chat-b": ["important"] },
+      });
+    });
 
     expect(JSON.parse(localStorage.getItem(markersKey)!)).toEqual(["chat-b"]);
     serverSessions = [];
     act(() => sessionUpdateHandlers.forEach((handler) => handler("chat-a")));
-    await waitFor(() => expect(setSidebarStateSpy).toHaveBeenLastCalledWith({
-      ...saved, view: expect.objectContaining(saved.view),
-      pinned_keys: [], archived_keys: [], session_order: [],
-      title_overrides: {}, tags_by_key: {}, workbench: { version: 1, tabs: {} },
-    }));
+    // The workbench reconciles to empty (all panes removed) as a commit.
+    await waitFor(() => expect(setSidebarStateSpy).toHaveBeenCalledWith(expect.objectContaining({
+      workbench: { version: 2, tabs: {} },
+    }), expect.anything()));
+    // The metadata update is a preference-only write (omits the workbench).
+    await waitFor(() => {
+      const writes = setSidebarStateSpy.mock.calls.map((c) => c[0]) as Array<Record<string, unknown>>;
+      const preferenceWrites = writes.filter((s) => !("workbench" in s));
+      const preferenceWrite = preferenceWrites[preferenceWrites.length - 1];
+      expect(preferenceWrite).toMatchObject({
+        pinned_keys: [], archived_keys: [], session_order: [],
+        title_overrides: {}, tags_by_key: {},
+      });
+    });
     expect(JSON.parse(localStorage.getItem(markersKey)!)).toEqual([]);
   }, 10_000);
 
@@ -4248,7 +4292,10 @@ describe("App layout", () => {
       name: "Alpha child pane actions",
     }), { button: 0, ctrlKey: false });
     expect(await screen.findByRole("menuitem", { name: "Delete" })).toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: "Remove" })).not.toBeInTheDocument();
+    // Folder organization is now offered on mobile as a menu fallback: the
+    // "Remove" from-group action is available. "Move to" is absent only because
+    // this fixture has no other group to move into (no move target).
+    expect(screen.getByRole("menuitem", { name: "Remove" })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Move to" })).not.toBeInTheDocument();
   });
 
@@ -4345,6 +4392,7 @@ describe("App layout", () => {
           }),
         }),
       }),
+      expect.anything(),
     ));
 
     fireEvent.pointerDown(within(tabGroup).getByRole("button", {
@@ -5206,11 +5254,864 @@ describe("App layout", () => {
       expect(screen.getByRole("dialog", { name: "Pair account" })).toBeVisible();
       expect(reads).toBe(2);
     } finally {
-      if (visibilityDescriptor) {
-        Object.defineProperty(document, "visibilityState", visibilityDescriptor);
-      } else {
-        Reflect.deleteProperty(document, "visibilityState");
-      }
-    }
+       if (visibilityDescriptor) {
+         Object.defineProperty(document, "visibilityState", visibilityDescriptor);
+       } else {
+         Reflect.deleteProperty(document, "visibilityState");
+       }
+     }
   });
+
+  function fiveMemberFolderState() {
+    const keys = ["websocket:a", "websocket:b", "websocket:c", "websocket:d", "websocket:e"];
+    mockSessions = keys.map((key, index) => ({
+      key, channel: "websocket", chatId: key.slice("websocket:".length),
+      createdAt: null, updatedAt: null, title: `Topic ${index + 1}`,
+      preview: `Preview ${index + 1}`,
+    }));
+    const sidebarState: SidebarStatePayload = {
+      schema_version: 1, pinned_keys: [], archived_keys: [], session_order: [],
+      title_overrides: {}, project_name_overrides: {}, tags_by_key: {}, collapsed_groups: {},
+      workbench: {
+        version: 2,
+        tabs: {
+          "tab:folder": {
+            explicit: true, mode: "folder", title: null,
+            paneKeys: keys, layoutPaneKeys: keys,
+            layout: "columns", splitRatios: [],
+          },
+        },
+      },
+      view: { density: "comfortable", show_archived: false, sort: "updated_desc" },
+    };
+    persistedSidebarState = sidebarState;
+    mockFetchRoutes({
+      "/api/settings": baseSettingsPayload(),
+      "/api/webui/sidebar-state": sidebarState,
+    });
+    return keys;
+  }
+
+  it("renders only the selected member of a >4 topic folder as a single thread", async () => {
+    fiveMemberFolderState();
+    window.history.replaceState(null, "", `/#/chat/${encodeURIComponent("websocket:c")}`);
+    render(<App />);
+    const grid = await screen.findByTestId("pane-grid");
+    const panes = grid.querySelectorAll("[data-testid^='workbench-pane-']");
+    expect(panes).toHaveLength(1);
+    const activePane = grid.querySelector("[data-testid='workbench-pane-websocket:c']");
+    expect(activePane).not.toBeNull();
+    expect(activePane?.getAttribute("data-active")).toBe("true");
+    expect(screen.queryByRole("button", { name: "Add pane" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Pane layout/ })).not.toBeInTheDocument();
+  });
+
+  it("keeps the selected thread when collapsing the active topic folder", async () => {
+    fiveMemberFolderState();
+    window.history.replaceState(null, "", `/#/chat/${encodeURIComponent("websocket:c")}`);
+    render(<App />);
+    const grid = await screen.findByTestId("pane-grid");
+    expect(grid.querySelector("[data-testid='workbench-pane-websocket:c']")).not.toBeNull();
+    const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
+    fireEvent.click(within(sidebar).getByRole("button", { name: /Collapse topic group/i }));
+    // Collapsing the folder's disclosure must not close or switch the open thread.
+    expect(grid.querySelector("[data-testid='workbench-pane-websocket:c']")).not.toBeNull();
+    expect(grid.querySelectorAll("[data-testid^='workbench-pane-']")).toHaveLength(1);
+  });
+
+  it("creates, attaches and selects a new topic in the active folder (New topic in group)", async () => {
+    const keys = ["websocket:a", "websocket:b"];
+    mockSessions = keys.map((key, index) => ({
+      key, channel: "websocket", chatId: key.slice("websocket:".length),
+      createdAt: null, updatedAt: null, title: `Topic ${index + 1}`, preview: `P${index + 1}`,
+    }));
+    const sidebarState: SidebarStatePayload = {
+      schema_version: 1, pinned_keys: [], archived_keys: [], session_order: [],
+      title_overrides: {}, project_name_overrides: {}, tags_by_key: {}, collapsed_groups: {},
+      workbench: {
+        version: 2,
+        tabs: {
+          "tab:folder": {
+            explicit: true, mode: "folder", title: null,
+            paneKeys: keys, layoutPaneKeys: keys, layout: "columns", splitRatios: [],
+          },
+        },
+      },
+      view: { density: "comfortable", show_archived: false, sort: "updated_desc" },
+    };
+    createChatSpy.mockResolvedValue("new-topic");
+    mockFetchRoutes({
+      "/api/settings": baseSettingsPayload(),
+      "/api/webui/sidebar-state": sidebarState,
+    });
+    window.history.replaceState(null, "", `/#/chat/${encodeURIComponent("websocket:a")}`);
+    render(<App />);
+    await screen.findByTestId("pane-grid");
+    act(() => statusHandlers.forEach((handler) => handler("open")));
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "New topic in group" }));
+
+    // The topic is created once, attached to the folder, and selected.
+    await waitFor(() => expect(createChatSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(window.location.hash)
+      .toBe(`#/chat/${encodeURIComponent("websocket:new-topic")}`));
+    await waitFor(() => expect(setSidebarStateSpy).toHaveBeenCalledWith(expect.objectContaining({
+      workbench: expect.objectContaining({
+        version: 2,
+        tabs: expect.objectContaining({
+          "tab:folder": expect.objectContaining({
+            mode: "folder",
+            paneKeys: expect.arrayContaining(["websocket:new-topic"]),
+          }),
+        }),
+      }),
+    }), expect.anything()));
+  });
+
+  it("does not change the folder when creating a topic in it fails", async () => {
+    const keys = ["websocket:a", "websocket:b"];
+    mockSessions = keys.map((key, index) => ({
+      key, channel: "websocket", chatId: key.slice("websocket:".length),
+      createdAt: null, updatedAt: null, title: `Topic ${index + 1}`, preview: `P${index + 1}`,
+    }));
+    const sidebarState: SidebarStatePayload = {
+      schema_version: 1, pinned_keys: [], archived_keys: [], session_order: [],
+      title_overrides: {}, project_name_overrides: {}, tags_by_key: {}, collapsed_groups: {},
+      workbench: {
+        version: 2,
+        tabs: {
+          "tab:folder": {
+            explicit: true, mode: "folder", title: null,
+            paneKeys: keys, layoutPaneKeys: keys, layout: "columns", splitRatios: [],
+          },
+        },
+      },
+      view: { density: "comfortable", show_archived: false, sort: "updated_desc" },
+    };
+    createChatSpy.mockRejectedValueOnce(new Error("create failed"));
+    mockFetchRoutes({
+      "/api/settings": baseSettingsPayload(),
+      "/api/webui/sidebar-state": sidebarState,
+    });
+    window.history.replaceState(null, "", `/#/chat/${encodeURIComponent("websocket:a")}`);
+    render(<App />);
+    await screen.findByTestId("pane-grid");
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "New topic in group" }));
+    await waitFor(() => expect(createChatSpy).toHaveBeenCalledTimes(1));
+    // The failed create leaves the route and folder membership unchanged.
+    await act(async () => {});
+    expect(window.location.hash).toBe(`#/chat/${encodeURIComponent("websocket:a")}`);
+    expect(setSidebarStateSpy).not.toHaveBeenCalled();
+  });
+
+  function twoMemberFolderState() {
+    const keys = ["websocket:a", "websocket:b"];
+    mockSessions = keys.map((key, index) => ({
+      key, channel: "websocket", chatId: key.slice("websocket:".length),
+      createdAt: null, updatedAt: null, title: `Topic ${index + 1}`, preview: `P${index + 1}`,
+    }));
+    const sidebarState: SidebarStatePayload = {
+      schema_version: 1, pinned_keys: [], archived_keys: [], session_order: [],
+      title_overrides: {}, project_name_overrides: {}, tags_by_key: {}, collapsed_groups: {},
+      workbench: {
+        version: 2,
+        tabs: {
+          "tab:folder": {
+            explicit: true, mode: "folder", title: null,
+            paneKeys: keys, layoutPaneKeys: keys, layout: "columns", splitRatios: [],
+          },
+        },
+      },
+      view: { density: "comfortable", show_archived: false, sort: "updated_desc" },
+    };
+    mockFetchRoutes({
+      "/api/settings": baseSettingsPayload(),
+      "/api/webui/sidebar-state": sidebarState,
+    });
+  }
+
+  it("creates exactly one topic and keeps it standalone when the folder attach is refused", async () => {
+    twoMemberFolderState();
+    createChatSpy.mockResolvedValue("new-topic");
+    // The server definitively refuses the sidebar write (a 400).
+    setSidebarStateSpy.mockImplementationOnce(() => Promise.reject(
+      Object.assign(new Error("invalid mutation"), { name: "WebUIMutationError", status: 400 }),
+    ));
+    window.history.replaceState(null, "", `/#/chat/${encodeURIComponent("websocket:a")}`);
+    render(<App />);
+    await screen.findByTestId("pane-grid");
+    act(() => statusHandlers.forEach((handler) => handler("open")));
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "New topic in group" }));
+
+    // The topic is created exactly once (a refused attach never re-creates it).
+    await waitFor(() => expect(createChatSpy).toHaveBeenCalledTimes(1));
+    // The refused attach surfaces an actionable error and rolls the folder back.
+    await waitFor(() =>
+      expect(screen.getByText("Couldn't apply this change")).toBeInTheDocument());
+    // The folder still holds its original two members; the new topic is standalone.
+    const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
+    expect(within(sidebar).getByRole("button", { name: "Group: Topic 1" }))
+      .toHaveTextContent("2 topics");
+  });
+
+  function twoMemberFolderKeys() {
+    const keys = ["websocket:a", "websocket:b", "websocket:c"];
+    mockSessions = keys.map((key, index) => ({
+      key, channel: "websocket", chatId: key.slice("websocket:".length),
+      createdAt: null, updatedAt: null, title: `Topic ${index + 1}`, preview: `P${index + 1}`,
+    }));
+    const sidebarState: SidebarStatePayload = {
+      schema_version: 1, pinned_keys: [], archived_keys: [], session_order: [],
+      title_overrides: {}, project_name_overrides: {}, tags_by_key: {}, collapsed_groups: {},
+      workbench: {
+        version: 2,
+        tabs: {
+          "tab:folder": {
+            explicit: true, mode: "folder", title: null,
+            paneKeys: keys, layoutPaneKeys: keys, layout: "columns", splitRatios: [],
+          },
+        },
+      },
+      view: { density: "comfortable", show_archived: false, sort: "updated_desc" },
+    };
+    mockFetchRoutes({
+      "/api/settings": baseSettingsPayload(),
+      "/api/webui/sidebar-state": sidebarState,
+    });
+    return keys;
+  }
+
+  function firePopState(): void {
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  }
+
+  it("navigates between individual folder members with working Back/Forward", async () => {
+    const keys = twoMemberFolderKeys();
+    window.history.replaceState(null, "", `/#/chat/${encodeURIComponent("websocket:a")}`);
+    render(<App />);
+    // Wait for the workbench to mount (cold init can be slow on the first run).
+    await screen.findByTestId("pane-grid", {}, { timeout: 5_000 });
+    // Re-query the grid each step: the pane grid is re-created as the active
+    // member changes, so a single captured node goes stale.
+    const showOnly = (memberKey: string) => waitFor(() => {
+      const grid = screen.getByTestId("pane-grid");
+      expect(grid.querySelector(`[data-testid='workbench-pane-${memberKey}']`)).not.toBeNull();
+      expect(grid.querySelectorAll("[data-testid^='workbench-pane-']")).toHaveLength(1);
+    }, { timeout: 5_000 });
+
+    // The first member is shown; the other members are not mounted as panes.
+    await showOnly(keys[0]);
+
+    const user = userEvent.setup();
+    // Select a different member from the sidebar (a real navigation).
+    await user.click(screen.getByRole("button", { name: "Topic 2" }));
+    await waitFor(() => expect(window.location.hash)
+      .toBe(`#/chat/${encodeURIComponent("websocket:b")}`), { timeout: 5_000 });
+    await showOnly(keys[1]);
+
+    // Browser Back returns to the previously viewed member.
+    act(() => { window.history.back(); firePopState(); });
+    await waitFor(() => expect(window.location.hash)
+      .toBe(`#/chat/${encodeURIComponent("websocket:a")}`), { timeout: 5_000 });
+    await showOnly(keys[0]);
+
+    // Browser Forward advances again to the later member.
+    act(() => { window.history.forward(); firePopState(); });
+    await waitFor(() => expect(window.location.hash)
+      .toBe(`#/chat/${encodeURIComponent("websocket:b")}`), { timeout: 5_000 });
+    await showOnly(keys[1]);
+  });
+
+  it("a second client reopens a >4-member topic folder from persisted state without downgrading it", async () => {
+    const keys = fiveMemberFolderState();
+    // The persisted state is a v2 topic folder holding all five members.
+    const persisted = persistedSidebarState as SidebarStatePayload;
+    expect(persisted.workbench?.version).toBe(2);
+    expect(persisted.workbench?.tabs?.["tab:folder"]?.mode).toBe("folder");
+    expect(persisted.workbench?.tabs?.["tab:folder"]?.paneKeys).toHaveLength(5);
+
+    // Client 1 opens the folder and shows only the selected member.
+    window.history.replaceState(null, "", `/#/chat/${encodeURIComponent(keys[2])}`);
+    const { unmount } = render(<App />);
+    const grid1 = await screen.findByTestId("pane-grid", {}, { timeout: 5_000 });
+    expect(grid1.querySelectorAll("[data-testid^='workbench-pane-']")).toHaveLength(1);
+    expect(grid1.querySelector(`[data-testid='workbench-pane-${keys[2]}']`)).not.toBeNull();
+    unmount();
+
+    // Client 2 is a fresh client that loads the same persisted state.
+    window.history.replaceState(null, "", `/#/chat/${encodeURIComponent(keys[4])}`);
+    render(<App />);
+    const grid2 = await screen.findByTestId("pane-grid", {}, { timeout: 5_000 });
+    // It is still a folder (only the selected member mounts; a downgraded
+    // side-by-side would mount up to four panes and drop the fifth member).
+    expect(grid2.querySelectorAll("[data-testid^='workbench-pane-']")).toHaveLength(1);
+    expect(grid2.querySelector(`[data-testid='workbench-pane-${keys[4]}']`)).not.toBeNull();
+    // The folder still reports all five members in the sidebar.
+    const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
+    expect(within(sidebar).getByRole("button", { name: /Group/ }))
+      .toHaveTextContent("5 topics");
+  });
+
+  function stubMobileViewport(): void {
+    vi.stubGlobal("matchMedia", vi.fn((query: string) => ({
+      matches: query.includes("max-width: 767px"),
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })));
+  }
+
+  it("offers the folder mode menu from the group actions and switches the mode", async () => {
+    twoMemberFolderKeys();
+    window.history.replaceState(null, "", `/#/chat/${encodeURIComponent("websocket:a")}`);
+    render(<App />);
+    await screen.findByTestId("pane-grid");
+    const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
+    // Open the group's action menu (the folder's "Topic actions" trigger).
+    const groupActions = within(sidebar).getByRole("button", { name: /Topic actions for/ });
+    fireEvent.pointerDown(groupActions, { button: 0, ctrlKey: false });
+    // The "Group mode" submenu is offered (regression: the Sidebar must forward
+    // onSetTabMode, otherwise the mode control never renders).
+    const modeSub = await screen.findByRole("menuitem", { name: "Group mode" });
+    fireEvent.pointerMove(modeSub, { pointerType: "mouse" });
+    // The submenu exposes both modes as radio options (the folder mode control
+    // is reachable; regression: the Sidebar must forward onSetTabMode).
+    await screen.findByRole("menuitemradio", { name: /Side-by-side/ });
+    await screen.findByRole("menuitemradio", { name: /Topic folder/ });
+    expect(screen.getByRole("menuitemradio", { name: /Topic folder/ }))
+      .toHaveAttribute("aria-checked", "true");
+  });
+
+  it("exposes folder organization from the mobile menu without enabling multi-pane rendering", async () => {
+    stubMobileViewport();
+    twoMemberFolderKeys();
+    window.history.replaceState(null, "", `/#/chat/${encodeURIComponent("websocket:a")}`);
+    render(<App />);
+    await waitFor(() => expect(connectSpy).toHaveBeenCalled());
+    act(() => statusHandlers.forEach((handler) => handler("open")));
+    await screen.findByTestId("pane-grid", {}, { timeout: 5_000 });
+    // The mobile workbench stays single-pane (no multi-pane rendering), yet the
+    // folder organization menu (Group mode) is now offered on mobile.
+    const grid = screen.getByTestId("pane-grid");
+    expect(grid.querySelectorAll("[data-testid^='workbench-pane-']")).toHaveLength(1);
+    const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
+    const groupActions = within(sidebar).getByRole("button", { name: /Topic actions for/ });
+    fireEvent.pointerDown(groupActions, { button: 0, ctrlKey: false });
+    const modeSub = await screen.findByRole("menuitem", { name: "Group mode" });
+    fireEvent.pointerMove(modeSub, { pointerType: "mouse" });
+    const radio = await screen.findByRole("menuitemradio", { name: /Side-by-side/ });
+    // Switching the mode on mobile persists the workbench change (actual
+    // invocation -> onSetTabMode -> commit) while the thread stays single-pane:
+    // the mobile workbench never renders multi-pane, so the grid keeps 1 pane.
+    fireEvent.click(radio);
+    await waitFor(() => expect(setSidebarStateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workbench: expect.objectContaining({
+          tabs: expect.objectContaining({
+            "tab:folder": expect.objectContaining({ mode: "side-by-side" }),
+          }),
+        }),
+      }),
+      expect.anything(),
+    ), { timeout: 5_000 });
+    expect(screen.getByTestId("pane-grid").querySelectorAll("[data-testid^='workbench-pane-']")).toHaveLength(1);
+    // Dismiss the menu before selecting a member (an open menu intercepts the tap).
+    const user = userEvent.setup();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+    // The member rows remain tappable and select the member (thread stays
+    // single-pane even in side-by-side mode on the mobile viewport).
+    await user.click(screen.getByRole("button", { name: "Topic 2" }));
+    await waitFor(() => expect(window.location.hash)
+      .toBe(`#/chat/${encodeURIComponent("websocket:b")}`), { timeout: 5_000 });
+    expect(screen.getByTestId("pane-grid").querySelectorAll("[data-testid^='workbench-pane-']")).toHaveLength(1);
+  });
+
+  it("creates a new topic from the mobile folder menu (New topic in group)", async () => {
+    stubMobileViewport();
+    twoMemberFolderKeys();
+    window.history.replaceState(null, "", `/#/chat/${encodeURIComponent("websocket:a")}`);
+    render(<App />);
+    await waitFor(() => expect(connectSpy).toHaveBeenCalled());
+    act(() => statusHandlers.forEach((handler) => handler("open")));
+    await screen.findByTestId("pane-grid", {}, { timeout: 5_000 });
+    createChatSpy.mockResolvedValue("new-topic");
+    // Open the group (folder) "Topic actions" menu on mobile.
+    const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
+    const groupActions = within(sidebar).getByRole("button", { name: /Topic actions for/ });
+    fireEvent.pointerDown(groupActions, { button: 0, ctrlKey: false });
+    // The folder menu offers "New topic in group" on mobile.
+    const newTopic = await screen.findByRole("menuitem", { name: "New topic in group" });
+    await userEvent.setup().click(newTopic);
+    // The topic is created once, attached to the folder, and selected.
+    await waitFor(() => expect(createChatSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(window.location.hash)
+      .toBe(`#/chat/${encodeURIComponent("websocket:new-topic")}`), { timeout: 5_000 });
+    await waitFor(() => expect(setSidebarStateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workbench: expect.objectContaining({
+          tabs: expect.objectContaining({
+            "tab:folder": expect.objectContaining({
+              mode: "folder",
+              paneKeys: expect.arrayContaining(["websocket:new-topic"]),
+            }),
+          }),
+        }),
+      }),
+      expect.anything(),
+    ), { timeout: 5_000 });
+  });
+
+  it("shows a full side-by-side target as blocked with an icon and explanation (Move to)", async () => {
+    // A side-by-side group at the four-pane cap is a rejected drop destination:
+    // it shows a lock "full" indicator with an accessible explanation.
+    const keys = ["websocket:a", "websocket:b", "websocket:c", "websocket:d", "websocket:e"];
+    mockSessions = keys.map((key, index) => ({
+      key, channel: "websocket", chatId: key.slice("websocket:".length),
+      createdAt: null, updatedAt: null, title: `Topic ${index + 1}`, preview: `P${index + 1}`,
+    }));
+    const sidebarState: SidebarStatePayload = {
+      schema_version: 1, pinned_keys: [], archived_keys: [], session_order: [],
+      title_overrides: {}, project_name_overrides: {}, tags_by_key: {}, collapsed_groups: {},
+      workbench: {
+        version: 2,
+        tabs: {
+          "tab:full": {
+            explicit: true, mode: "side-by-side", title: "FullGroup",
+            paneKeys: keys.slice(0, 4), layoutPaneKeys: keys.slice(0, 4), layout: "columns", splitRatios: [],
+          },
+          "tab:other": {
+            explicit: true, mode: "side-by-side", title: "OtherGroup",
+            paneKeys: [keys[4]], layoutPaneKeys: [keys[4]], layout: "columns", splitRatios: [],
+          },
+        },
+      },
+      view: { density: "comfortable", show_archived: false, sort: "updated_desc" },
+    };
+    mockFetchRoutes({
+      "/api/settings": baseSettingsPayload(),
+      "/api/webui/sidebar-state": sidebarState,
+    });
+    window.history.replaceState(null, "", `/#/chat/${encodeURIComponent("websocket:e")}`);
+    render(<App />);
+    await waitFor(() => expect(connectSpy).toHaveBeenCalled());
+    act(() => statusHandlers.forEach((handler) => handler("open")));
+    await screen.findByTestId("pane-grid", {}, { timeout: 5_000 });
+    // The full side-by-side group shows a lock "full" indicator with an accessible
+    // explanation (it cannot accept another pane).
+    expect(screen.getByRole("img", { name: /side-by-side groups hold at most/ }))
+      .toBeInTheDocument();
+    // The "Move to" submenu (from a member of the other group) lists the full
+    // group as a blocked (disabled) target with the explanation.
+    const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
+    const memberActions = within(sidebar).getByRole("button", { name: /Topic 5 pane actions/ });
+    fireEvent.pointerDown(memberActions, { button: 0, ctrlKey: false });
+    const moveTo = await screen.findByRole("menuitem", { name: /Move to/ });
+    fireEvent.pointerMove(moveTo, { pointerType: "mouse" });
+    const fullItem = await screen.findByRole("menuitem", { name: /FullGroup/ });
+    expect(fullItem).toHaveAttribute("aria-disabled", "true");
+    expect(fullItem.getAttribute("title")).toMatch(/side-by-side groups hold at most/);
+  });
+
+  function standaloneTopicKey(): string {
+    const key = "websocket:a";
+    mockSessions = [{
+      key, channel: "websocket", chatId: "a",
+      createdAt: null, updatedAt: null, title: "Topic A", preview: "P",
+    }];
+    mockFetchRoutes({
+      "/api/settings": baseSettingsPayload(),
+      "/api/webui/sidebar-state": {},
+    });
+    return key;
+  }
+
+  it("creates a topic folder from the topic menu via the Sidebar wrapper (desktop)", async () => {
+    const key = standaloneTopicKey();
+    window.history.replaceState(null, "", `/#/chat/${encodeURIComponent(key)}`);
+    render(<App />);
+    // The mock connection is closed until signalled "open"; sidebar-state writes
+    // are queued (and setSidebarState never fires) while it is closed, so connect
+    // before interacting (same setup as the persistence tests at 2522/5308/5404).
+    await waitFor(() => expect(connectSpy).toHaveBeenCalled());
+    act(() => statusHandlers.forEach((handler) => handler("open")));
+    const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
+    await within(sidebar).findByRole("button", { name: "Topic A" });
+    // Open the standalone topic's action menu and invoke "Create topic group"
+    // with a real click (Radix item-select -> onSelect -> commit -> persist).
+    const topicActions = within(sidebar).getByRole("button", { name: /Topic actions for/ });
+    fireEvent.pointerDown(topicActions, { button: 0, ctrlKey: false });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Create topic group" }));
+    // The commit creates a folder tab holding the topic as its only member
+    // (actual invocation -> membership -> persistence).
+    await waitFor(() => {
+      if (setSidebarStateSpy.mock.calls.length === 0) throw new Error("no setSidebarState calls yet");
+      const sent = setSidebarStateSpy.mock.calls
+        .map((c) => c[0] as SidebarStatePayload)
+        .find((s) => s.workbench?.tabs && Object.values(s.workbench.tabs).some(
+          (tab) => tab.mode === "folder" && tab.paneKeys.length === 1 && tab.paneKeys[0] === key,
+        ));
+      expect(sent).toBeTruthy();
+    }, { timeout: 5_000 });
+  });
+
+  it("switches a folder to side-by-side from the group menu via the Sidebar wrapper (desktop)", async () => {
+    twoMemberFolderKeys();
+    window.history.replaceState(null, "", `/#/chat/${encodeURIComponent("websocket:a")}`);
+    render(<App />);
+    await waitFor(() => expect(connectSpy).toHaveBeenCalled());
+    act(() => statusHandlers.forEach((handler) => handler("open")));
+    const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
+    const groupActions = within(sidebar).getByRole("button", { name: /Topic actions for/ });
+    fireEvent.pointerDown(groupActions, { button: 0, ctrlKey: false });
+    const modeSub = await screen.findByRole("menuitem", { name: "Group mode" });
+    fireEvent.pointerMove(modeSub, { pointerType: "mouse" });
+    // A real click on the radio selects the mode and fires the group's
+    // onValueChange -> onSetTabMode (actual invocation, not just presence):
+    // the commit rewrites the tab to side-by-side.
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /Side-by-side/ }));
+    await waitFor(() => expect(setSidebarStateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workbench: expect.objectContaining({
+          tabs: expect.objectContaining({
+            "tab:folder": expect.objectContaining({ mode: "side-by-side" }),
+          }),
+        }),
+      }),
+      expect.anything(),
+    ), { timeout: 5_000 });
+  });
+
+  // --- Drop-path coverage: actual drag/drop into and out of a large folder and
+  // --- the rejected full side-by-side destination (App-level, end-to-end).
+
+  function makeDataTransfer(): DataTransfer {
+    const values = new Map<string, string>();
+    return {
+      effectAllowed: "none",
+      dropEffect: "none",
+      setData: vi.fn((type: string, value: string) => values.set(type, value)),
+      getData: vi.fn((type: string) => values.get(type) ?? ""),
+      types: [SESSION_DRAG_TYPE],
+    } as unknown as DataTransfer;
+  }
+
+  function largeFolderWithStandalone(extra: string): string[] {
+    // A topic folder holding five members (well over the side-by-side cap) plus a
+    // standalone topic that can be dropped in. Returns the folder member keys.
+    const keys = ["websocket:a", "websocket:b", "websocket:c", "websocket:d", "websocket:e"];
+    mockSessions = [...keys, extra].map((key, index) => ({
+      key, channel: "websocket", chatId: key.slice("websocket:".length),
+      createdAt: null, updatedAt: null, title: `Topic ${index + 1}`, preview: `P${index + 1}`,
+    }));
+    const sidebarState: SidebarStatePayload = {
+      schema_version: 1, pinned_keys: [], archived_keys: [], session_order: [],
+      title_overrides: {}, project_name_overrides: {}, tags_by_key: {}, collapsed_groups: {},
+      workbench: {
+        version: 2,
+        tabs: {
+          "tab:folder": {
+            explicit: true, mode: "folder", title: null,
+            paneKeys: keys, layoutPaneKeys: keys, layout: "columns", splitRatios: [],
+          },
+        },
+      },
+      view: { density: "comfortable", show_archived: false, sort: "updated_desc" },
+    };
+    mockFetchRoutes({
+      "/api/settings": baseSettingsPayload(),
+      "/api/webui/sidebar-state": sidebarState,
+    });
+    return keys;
+  }
+
+  it("drops a standalone topic into a large (>4) topic folder and persists the added member", async () => {
+    largeFolderWithStandalone("websocket:solo");
+    window.history.replaceState(null, "", `/#/chat/${encodeURIComponent("websocket:a")}`);
+    render(<App />);
+    await waitFor(() => expect(connectSpy).toHaveBeenCalled());
+    act(() => statusHandlers.forEach((handler) => handler("open")));
+    await screen.findByTestId("pane-grid", {}, { timeout: 5_000 });
+
+    const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
+    const source = within(sidebar).getByRole("button", { name: "Topic 6" });
+    expect(source).toHaveAttribute("draggable", "true");
+    const folderSurface = within(sidebar)
+      .getByRole("button", { name: "Group: Topic 1" })
+      .closest("[data-sidebar-tab-group]")!
+      .querySelector("[data-workbench-tab-surface]")!;
+
+    const dataTransfer = makeDataTransfer();
+    fireEvent.dragStart(source, { dataTransfer });
+    fireEvent.dragEnter(folderSurface, { dataTransfer });
+    fireEvent.dragOver(folderSurface, { dataTransfer });
+    // A folder has no membership cap, so the large folder is a valid drop target.
+    expect(sidebar.querySelector("[data-pane-drop-target='true']")).not.toBeNull();
+    fireEvent.drop(folderSurface, { dataTransfer });
+
+    // The member is attached to the folder and persisted (the folder now holds six).
+    await waitFor(() => {
+      const sent = setSidebarStateSpy.mock.calls
+        .map((c) => c[0] as SidebarStatePayload)
+        .find((s) => s.workbench?.tabs?.["tab:folder"]?.paneKeys?.includes("websocket:solo"));
+      expect(sent?.workbench?.tabs?.["tab:folder"]?.paneKeys).toHaveLength(6);
+    }, { timeout: 5_000 });
+  });
+
+  it("detaches a member out of a large (>4) topic folder via the Detach menu and keeps the remaining order", async () => {
+    const keys = largeFolderWithStandalone("websocket:solo");
+    window.history.replaceState(null, "", `/#/chat/${encodeURIComponent(keys[0])}`);
+    render(<App />);
+    await waitFor(() => expect(connectSpy).toHaveBeenCalled());
+    act(() => statusHandlers.forEach((handler) => handler("open")));
+    await screen.findByTestId("pane-grid", {}, { timeout: 5_000 });
+
+    const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
+    // Open a member's (Topic 3) pane-action menu and invoke "Detach" (an actual
+    // menu invocation -> onDetachPane -> commit -> persist).
+    const memberActions = within(sidebar).getByRole("button", { name: /Topic 3 pane actions/ });
+    fireEvent.pointerDown(memberActions, { button: 0, ctrlKey: false });
+    const detach = await screen.findByRole("menuitem", { name: "Remove" });
+    fireEvent.click(detach);
+
+    // The member is detached; the folder keeps its remaining five in order.
+    await waitFor(() => {
+      const sent = setSidebarStateSpy.mock.calls
+        .map((c) => c[0] as SidebarStatePayload)
+        .find((s) => {
+          const members = s.workbench?.tabs?.["tab:folder"]?.paneKeys ?? [];
+          return members.length === 4 && !members.includes("websocket:c");
+        });
+      expect(sent?.workbench?.tabs?.["tab:folder"]?.paneKeys).toEqual(
+        ["websocket:a", "websocket:b", "websocket:d", "websocket:e"],
+      );
+    }, { timeout: 5_000 });
+  });
+
+  it("rejects a drop onto a full side-by-side group (no attach, no write)", async () => {
+    const keys = ["websocket:a", "websocket:b", "websocket:c", "websocket:d", "websocket:e"];
+    mockSessions = keys.map((key, index) => ({
+      key, channel: "websocket", chatId: key.slice("websocket:".length),
+      createdAt: null, updatedAt: null, title: `Topic ${index + 1}`, preview: `P${index + 1}`,
+    }));
+    const sidebarState: SidebarStatePayload = {
+      schema_version: 1, pinned_keys: [], archived_keys: [], session_order: [],
+      title_overrides: {}, project_name_overrides: {}, tags_by_key: {}, collapsed_groups: {},
+      workbench: {
+        version: 2,
+        tabs: {
+          "tab:full": {
+            explicit: true, mode: "side-by-side", title: "FullGroup",
+            paneKeys: keys.slice(0, 4), layoutPaneKeys: keys.slice(0, 4), layout: "columns", splitRatios: [],
+          },
+          "tab:solo": {
+            explicit: true, mode: "side-by-side", title: "Solo",
+            paneKeys: [keys[4]], layoutPaneKeys: [keys[4]], layout: "columns", splitRatios: [],
+          },
+        },
+      },
+      view: { density: "comfortable", show_archived: false, sort: "updated_desc" },
+    };
+    mockFetchRoutes({
+      "/api/settings": baseSettingsPayload(),
+      "/api/webui/sidebar-state": sidebarState,
+    });
+    window.history.replaceState(null, "", `/#/chat/${encodeURIComponent("websocket:e")}`);
+    render(<App />);
+    await waitFor(() => expect(connectSpy).toHaveBeenCalled());
+    act(() => statusHandlers.forEach((handler) => handler("open")));
+    await screen.findByTestId("pane-grid", {}, { timeout: 5_000 });
+
+    const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
+    const source = within(sidebar).getByRole("button", { name: "Topic 5" });
+    const fullSurface = within(sidebar)
+      .getByRole("button", { name: "Group: FullGroup" })
+      .closest("[data-sidebar-tab-group]")!
+      .querySelector("[data-workbench-tab-surface]")!;
+
+    const dataTransfer = makeDataTransfer();
+    fireEvent.dragStart(source, { dataTransfer });
+    // The full side-by-side group is a rejected destination: no drop-target state.
+    fireEvent.dragEnter(fullSurface, { dataTransfer });
+    fireEvent.dragOver(fullSurface, { dataTransfer });
+    expect(sidebar.querySelector("[data-pane-drop-target='true']")).toBeNull();
+    fireEvent.drop(fullSurface, { dataTransfer });
+    // No workbench write is issued for the rejected drop.
+    expect(setSidebarStateSpy).not.toHaveBeenCalled();
+  });
+
+  // --- Running turn / composer draft destination across a conversion ---
+  // A group's mode conversion must never re-route the active session's running
+  // turn or its composer draft to a different topic: the destination is keyed by
+  // the session, not the group, so both survive a folder <-> side-by-side switch.
+
+  it("keeps a running turn on its topic when the parent folder converts to side-by-side", async () => {
+    const keys = ["websocket:a", "websocket:b"];
+    mockSessions = keys.map((key, index) => ({
+      key, channel: "websocket", chatId: key.slice("websocket:".length),
+      createdAt: null, updatedAt: null, title: `Topic ${index + 1}`, preview: `P${index + 1}`,
+    }));
+    const sidebarState: SidebarStatePayload = {
+      schema_version: 1, pinned_keys: [], archived_keys: [], session_order: [],
+      title_overrides: {}, project_name_overrides: {}, tags_by_key: {}, collapsed_groups: {},
+      workbench: {
+        version: 2,
+        tabs: {
+          "tab:folder": {
+            explicit: true, mode: "folder", title: null,
+            paneKeys: keys, layoutPaneKeys: keys, layout: "columns", splitRatios: [],
+          },
+        },
+      },
+      view: { density: "comfortable", show_archived: false, sort: "updated_desc" },
+    };
+    mockFetchRoutes({
+      "/api/settings": baseSettingsPayload(),
+      "/api/webui/sidebar-state": sidebarState,
+    });
+    window.history.replaceState(null, "", `/#/chat/${encodeURIComponent("websocket:a")}`);
+    render(<App />);
+    await waitFor(() => expect(connectSpy).toHaveBeenCalled());
+    act(() => statusHandlers.forEach((handler) => handler("open")));
+    await screen.findByTestId("pane-grid", {}, { timeout: 5_000 });
+
+    // Topic 1 is running before the conversion.
+    act(() => { for (const handler of runStatusHandlers) handler("a", runState(12_345)); });
+    expect(screen.getByRole("img", { name: "Agent running" })).toBeInTheDocument();
+
+    // Convert the folder to side-by-side via the group's mode menu.
+    const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
+    const groupActions = within(sidebar).getByRole("button", { name: /Topic actions for/ });
+    fireEvent.pointerDown(groupActions, { button: 0, ctrlKey: false });
+    const modeSub = await screen.findByRole("menuitem", { name: "Group mode" });
+    fireEvent.pointerMove(modeSub, { pointerType: "mouse" });
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /Side-by-side/ }));
+    await waitFor(() => expect(setSidebarStateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workbench: expect.objectContaining({
+          tabs: expect.objectContaining({
+            "tab:folder": expect.objectContaining({ mode: "side-by-side" }),
+          }),
+        }),
+      }),
+      expect.anything(),
+    ), { timeout: 5_000 });
+
+    // The running turn stays on its topic (Topic 1) after the conversion: it is
+    // keyed by the session, not the group, so the folder -> side-by-side switch
+    // does not re-route or drop it. (Asserted on the sidebar row, which tracks the
+    // session's run state regardless of which pane the conversion surfaces.)
+    expect(within(sidebar).getByRole("img", { name: "Agent running" })).toBeInTheDocument();
+
+    // The active topic must not re-route on the conversion: the folder's single
+    // visible member (Topic 1) stays the active pane. A bug here surfaced as the
+    // newly-mounted second pane's composer auto-grabbing focus and re-activating
+    // its pane (Topic 2) via the workbench focus capture.
+    const grid = screen.getByTestId("pane-grid");
+    expect(grid.querySelector("[data-testid='workbench-pane-websocket:a']")?.getAttribute("data-active")).toBe("true");
+    expect(grid.querySelector("[data-testid='workbench-pane-websocket:b']")?.getAttribute("data-active")).toBe("false");
+  });
+
+  it("keeps a composer draft on its topic when the parent folder converts to side-by-side", async () => {
+    const keys = ["websocket:a", "websocket:b"];
+    mockSessions = keys.map((key, index) => ({
+      key, channel: "websocket", chatId: key.slice("websocket:".length),
+      createdAt: null, updatedAt: null, title: `Topic ${index + 1}`, preview: `P${index + 1}`,
+    }));
+    const sidebarState: SidebarStatePayload = {
+      schema_version: 1, pinned_keys: [], archived_keys: [], session_order: [],
+      title_overrides: {}, project_name_overrides: {}, tags_by_key: {}, collapsed_groups: {},
+      workbench: {
+        version: 2,
+        tabs: {
+          "tab:folder": {
+            explicit: true, mode: "folder", title: null,
+            paneKeys: keys, layoutPaneKeys: keys, layout: "columns", splitRatios: [],
+          },
+        },
+      },
+      view: { density: "comfortable", show_archived: false, sort: "updated_desc" },
+    };
+    // A fully-configured model (concrete provider + configured provider row) so the
+    // composer is sendable without the "Configure model" gate, matching the other
+    // app-layout send tests.
+    const base = baseSettingsPayload();
+    const settings = {
+      ...base,
+      agent: { ...base.agent, provider: "openai", resolved_provider: "openai" },
+      model_presets: base.model_presets.map((preset) => ({ ...preset, provider: "openai" })),
+      providers: [{ name: "openai", label: "OpenAI", configured: true }],
+    };
+    mockFetchRoutes({
+      "/api/settings": settings,
+      "/api/webui/sidebar-state": sidebarState,
+    });
+    window.history.replaceState(null, "", `/#/chat/${encodeURIComponent("websocket:a")}`);
+    render(<App />);
+    await waitFor(() => expect(connectSpy).toHaveBeenCalled());
+    act(() => statusHandlers.forEach((handler) => handler("open")));
+    await screen.findByTestId("pane-grid", {}, { timeout: 5_000 });
+
+    // Type a draft into the active topic's composer (stored by session key).
+    const user = userEvent.setup();
+    const composer = await screen.findByRole("textbox", {}, { timeout: 5_000 });
+    await user.type(composer, "draft that must survive");
+    expect(composer).toHaveValue("draft that must survive");
+
+    // Convert the folder to side-by-side via the group's mode menu.
+    const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
+    const groupActions = within(sidebar).getByRole("button", { name: /Topic actions for/ });
+    fireEvent.pointerDown(groupActions, { button: 0, ctrlKey: false });
+    const modeSub = await screen.findByRole("menuitem", { name: "Group mode" });
+    fireEvent.pointerMove(modeSub, { pointerType: "mouse" });
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /Side-by-side/ }));
+    await waitFor(() => expect(setSidebarStateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workbench: expect.objectContaining({
+          tabs: expect.objectContaining({
+            "tab:folder": expect.objectContaining({ mode: "side-by-side" }),
+          }),
+        }),
+      }),
+      expect.anything(),
+    ), { timeout: 5_000 });
+
+    // The draft is keyed by the session, so the folder -> side-by-side switch
+    // must not re-route or drop it: it persists under Topic 1's session key.
+    const stored = JSON.parse(
+      localStorage.getItem("nanobot.composer-draft.v1.websocket:a") ?? "null",
+    );
+    expect(stored?.text).toBe("draft that must survive");
+
+    // The active topic must not re-route on the conversion (the active pane stays
+    // on Topic 1), so the shared composer is Topic 1's composer and still shows
+    // the draft.
+    const grid = screen.getByTestId("pane-grid");
+    expect(grid.querySelector("[data-testid='workbench-pane-websocket:a']")?.getAttribute("data-active")).toBe("true");
+    expect(grid.querySelector("[data-testid='workbench-pane-websocket:b']")?.getAttribute("data-active")).toBe("false");
+    const activeComposer = screen.getByTestId("active-pane-composer");
+    expect(within(activeComposer).getByRole("textbox")).toHaveValue("draft that must survive");
+
+    // Submitting the restored draft routes it to the active topic's session
+    // (websocket:a -> chatId "a"), not whichever pane the conversion surfaced.
+    fireEvent.click(within(activeComposer).getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(sendMessageSpy).toHaveBeenCalledTimes(1));
+    expect(sendMessageSpy.mock.calls[0]?.[0]).toBe("a");
+  });
+
+  // The verified-commit rollback on a definitive refusal is exercised end-to-end
+  // above (the refused "New topic in group" attach) and directly at the hook
+  // layer (useSidebarState: rollback + no replay on a 400, retain + resend on a
+  // 503). Every workbench mutation (move, conversion, create, dissolve) shares
+  // that same commit path, so a separate menu-driven conversion test is not
+  // required for the rollback guarantee.
 });

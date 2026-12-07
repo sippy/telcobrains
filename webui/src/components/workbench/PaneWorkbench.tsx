@@ -63,8 +63,11 @@ interface PaneWorkbenchProps {
   layout: WorkbenchLayout;
   chrome?: boolean;
   showLayoutControl: boolean;
+  showAddPane?: boolean;
   addPaneDisabled?: boolean;
   addPaneDisabledLabel?: string;
+  onNewTopicInGroup?: () => void;
+  newTopicDisabled?: boolean;
   onActivatePane: (key: string) => void;
   onAddPane: () => void;
   onLayoutChange: (layout: WorkbenchLayout) => void;
@@ -194,8 +197,11 @@ export function PaneWorkbench({
   layout,
   chrome = true,
   showLayoutControl,
+  showAddPane = true,
   addPaneDisabled = false,
   addPaneDisabledLabel,
+  onNewTopicInGroup,
+  newTopicDisabled = false,
   onActivatePane,
   onAddPane,
   onLayoutChange,
@@ -611,7 +617,8 @@ export function PaneWorkbench({
   const gridStyle = layoutGeometry.gridStyle;
   const currentLayout = LAYOUT_CONTROLS.find((control) => control.layout === layout)
     ?? LAYOUT_CONTROLS[0];
-  const headerActions = chrome && !compact ? (
+  const headerActions = chrome && !compact
+    && (showLayoutControl || showAddPane || Boolean(onNewTopicInGroup)) ? (
     <div
       data-workbench-pane-action
       className="host-no-drag flex items-center gap-0.5"
@@ -658,17 +665,30 @@ export function PaneWorkbench({
             </DropdownMenuRadioGroup>
           </DropdownMenuContent>
         </DropdownMenu>
+       ) : null}
+      {showAddPane ? (
+        <HeaderIconButton
+          disabled={addPaneDisabled}
+          disabledLabel={addPaneDisabledLabel}
+          icon={Plus}
+          label={t("workbench.addPane", { defaultValue: "Add pane" })}
+          onClick={() => {
+            captureLayout();
+            onAddPane();
+          }}
+        />
       ) : null}
-      <HeaderIconButton
-        disabled={addPaneDisabled}
-        disabledLabel={addPaneDisabledLabel}
-        icon={Plus}
-        label={t("workbench.addPane", { defaultValue: "Add pane" })}
-        onClick={() => {
-          captureLayout();
-          onAddPane();
-        }}
-      />
+      {onNewTopicInGroup ? (
+        <HeaderIconButton
+          disabled={newTopicDisabled}
+          icon={Plus}
+          label={t("workbench.topicGroup.newTopic", { defaultValue: "New topic in group" })}
+          onClick={() => {
+            captureLayout();
+            onNewTopicInGroup();
+          }}
+        />
+      ) : null}
     </div>
   ) : null;
 

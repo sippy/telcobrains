@@ -2579,6 +2579,23 @@
       "grid": "網格",
       "bsp": "BSP",
       "main-stack": "主次排列"
+    },
+    "topicGroup": {
+      "aria": "主題分組：{{title}}",
+      "collapse": "摺疊主題分組「{{title}}」",
+      "expand": "展開主題分組「{{title}}」",
+      "memberCount_one": "{{count}} 個主題",
+      "memberCount_other": "{{count}} 個主題",
+      "create": "建立主題分組",
+      "newTopic": "在分組中新建主題",
+      "groupMode": "分組模式",
+      "sideBySide": "並排",
+      "topicFolder": "主題資料夾",
+      "moveOutToConvert_one": "移出 {{count}} 個主題以切換為並排（最多 4 個）。",
+      "moveOutToConvert_other": "移出 {{count}} 個主題以切換為並排（最多 4 個）。",
+      "removeFromGroup": "移出分組",
+      "ungroup": "刪除主題分組",
+      "changeFailed": "無法套用此變更"
     }
   },
   "toast": {

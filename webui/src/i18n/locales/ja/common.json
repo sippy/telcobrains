@@ -2579,6 +2579,23 @@
       "grid": "グリッド",
       "bsp": "BSP",
       "main-stack": "メインとサブ"
+    },
+    "topicGroup": {
+      "aria": "トピックグループ: {{title}}",
+      "collapse": "トピックグループ「{{title}}」を折りたたむ",
+      "expand": "トピックグループ「{{title}}」を展開",
+      "memberCount_one": "トピック {{count}} 件",
+      "memberCount_other": "トピック {{count}} 件",
+      "create": "トピックグループを作成",
+      "newTopic": "グループに新しいトピック",
+      "groupMode": "グループモード",
+      "sideBySide": "並列表示",
+      "topicFolder": "トピックフォルダ",
+      "moveOutToConvert_one": "並列表示に切り替えるには、トピック {{count}} 件を他の場所へ移動してください（最大 4 件）。",
+      "moveOutToConvert_other": "並列表示に切り替えるには、トピック {{count}} 件を他の場所へ移動してください（最大 4 件）。",
+      "removeFromGroup": "グループから削除",
+      "ungroup": "トピックグループを削除",
+      "changeFailed": "変更を適用できませんでした"
     }
   },
   "toast": {

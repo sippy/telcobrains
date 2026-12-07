@@ -58,6 +58,7 @@ from nanobot.webui.file_preview import (
 from nanobot.webui.forking import handle_webui_fork_chat
 from nanobot.webui.gateway_services import GatewayServices
 from nanobot.webui.mcp_presets_api import normalize_mcp_preset_mentions
+from nanobot.webui.sidebar_state import StaleWorkbenchError
 from nanobot.webui.metadata import (
     WEBSOCKET_TURN_OWNER_METADATA_KEY,
     WEBUI_RESTART_CONTROL_METADATA_KEY,
@@ -467,8 +468,26 @@ class WebUICommandRouter:
                     detail="invalid_sidebar_state",
                 )
                 return
+            raw_revision = envelope.get("base_workbench_revision")
+            base_workbench_revision = (
+                raw_revision
+                if isinstance(raw_revision, int)
+                and not isinstance(raw_revision, bool)
+                and raw_revision >= 0
+                else None
+            )
             try:
-                saved_state = await self._http_router.sidebar_state.write(cast(dict[str, Any], state))
+                saved_state = await self._http_router.sidebar_state.write(
+                    cast(dict[str, Any], state),
+                    base_workbench_revision=base_workbench_revision,
+                )
+            except StaleWorkbenchError:
+                await self._transport.webui_send_event(
+                    connection,
+                    "error",
+                    detail="stale_workbench_revision",
+                )
+                return
             except (OSError, ValueError):
                 await self._transport.webui_send_event(
                     connection,

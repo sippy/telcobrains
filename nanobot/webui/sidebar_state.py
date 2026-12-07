@@ -33,10 +33,38 @@ _MAX_KEY_LEN = 512
 _MAX_TITLE_LEN = 160
 _MAX_TAG_LEN = 40
 _MAX_WORKBENCH_PANES = 4
+# Workbench versions. Version 1 predates Topic Groups and carries at most four
+# panes per group; version 2 is the capability-checked schema in which a
+# group may be a "folder" holding an ordered membership that exceeds four.
+_WORKBENCH_VERSION_LEGACY = 1
+_WORKBENCH_VERSION_CAPABLE = 2
+_WORKBENCH_MODES = {"side-by-side", "folder"}
+_WORKBENCH_MODE_SIDEBY = "side-by-side"
 _ALLOWED_DENSITIES = {"comfortable", "compact"}
 _ALLOWED_SORTS = {"updated_desc", "created_desc", "title_asc", "manual"}
 _ALLOWED_WORKBENCH_LAYOUTS = {"columns", "rows", "grid", "bsp", "main-stack"}
 _SIDEBAR_STATE_WRITE_LOCK = threading.Lock()
+
+
+class SidebarStateError(ValueError):
+    """Actionable validation or rejection failure for a sidebar state write.
+
+    Subclasses ``ValueError`` so the existing WebUI handlers surface it as a
+    client-visible error (HTTP 400 / ``invalid_sidebar_state``) rather than
+    reporting a rejected write as a success.
+    """
+
+
+class StaleWorkbenchError(Exception):
+    """A workbench write based on a stale workbench revision (HTTP 409).
+
+    A capable (version-2) client sends the ``workbench_revision`` it based its
+    edit on. If another client advanced the durable workbench in the meantime,
+    the write is rejected with this error (a 409 conflict) rather than silently
+    overwriting the other client's membership changes. The client refreshes and
+    rebases its pending operations. This is a conflict, not a validation failure,
+    so it is intentionally not a ``ValueError`` (which the handlers map to 400).
+    """
 
 
 def webui_sidebar_state_path() -> Path:
@@ -53,6 +81,10 @@ def default_webui_sidebar_state() -> dict[str, Any]:
         "tags_by_key": {},
         "collapsed_groups": {},
         "workbench": {"version": 1, "tabs": {}},
+        # Monotonic workbench revision: bumped once per durable workbench
+        # (version-bearing) write, so a client can base a workbench edit on a
+        # known revision and be rejected (409) if it went stale.
+        "workbench_revision": 0,
         "view": {
             "density": "comfortable",
             "show_archived": False,
@@ -152,15 +184,20 @@ def _clean_view(value: Any) -> dict[str, Any]:
     }
 
 
+def _empty_workbench() -> dict[str, Any]:
+    return {"version": _WORKBENCH_VERSION_LEGACY, "tabs": {}}
+
+
 def _clean_workbench(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
-        return {"version": 1, "tabs": {}}
+        return _empty_workbench()
     workbench = cast(dict[str, Any], value)
-    if workbench.get("version") != 1:
-        return {"version": 1, "tabs": {}}
+    version = workbench.get("version")
+    if version not in (_WORKBENCH_VERSION_LEGACY, _WORKBENCH_VERSION_CAPABLE):
+        return _empty_workbench()
     raw_tabs = workbench.get("tabs")
     if not isinstance(raw_tabs, dict):
-        return {"version": 1, "tabs": {}}
+        return _empty_workbench()
 
     tabs: dict[str, dict[str, Any]] = {}
     claimed_panes: set[str] = set()
@@ -169,11 +206,25 @@ def _clean_workbench(value: Any) -> dict[str, Any]:
         if tab_key is None or not isinstance(raw_tab, dict):
             continue
         tab = cast(dict[str, Any], raw_tab)
+        # Version 1 predates modes; any v1 tab (or an unknown/non-string mode)
+        # reads as a side-by-side group, preserving the legacy four-pane
+        # semantics. The isinstance guard keeps an unhashable mode (e.g. a list)
+        # from raising during set membership.
+        mode = tab.get("mode")
+        if (
+            version == _WORKBENCH_VERSION_LEGACY
+            or not isinstance(mode, str)
+            or mode not in _WORKBENCH_MODES
+        ):
+            mode = _WORKBENCH_MODE_SIDEBY
+        # A pane group is limited to four panes; a topic-folder keeps its full
+        # ordered membership, bounded only by the shared list limit.
+        membership_cap = _MAX_WORKBENCH_PANES if mode == _WORKBENCH_MODE_SIDEBY else _MAX_LIST_ITEMS
         pane_keys = [
             key
             for key in _clean_string_list(tab.get("paneKeys"))
             if key not in claimed_panes
-        ][:_MAX_WORKBENCH_PANES]
+        ][:membership_cap]
         if not pane_keys:
             continue
         explicit = tab.get("explicit") is True
@@ -182,14 +233,16 @@ def _clean_workbench(value: Any) -> dict[str, Any]:
         requested_layout_pane_keys = [
             key for key in _clean_string_list(tab.get("layoutPaneKeys")) if key in pane_keys
         ]
-        layout_pane_keys = requested_layout_pane_keys + [
+        # A topic-folder keeps its full ordered membership (no arbitrary
+        # four-item cap); a side-by-side group is bounded by the pane limit.
+        layout_pane_keys = (requested_layout_pane_keys + [
             key for key in pane_keys if key not in requested_layout_pane_keys
-        ]
+        ])[:membership_cap]
         claimed_panes.update(pane_keys)
         raw_layout = tab.get("layout")
         layout = raw_layout if raw_layout in _ALLOWED_WORKBENCH_LAYOUTS else "columns"
         title = _clean_string(tab.get("title"), max_len=_MAX_TITLE_LEN)
-        tabs[tab_key] = {
+        tab_state: dict[str, Any] = {
             "explicit": explicit,
             "title": title,
             "paneKeys": pane_keys,
@@ -197,7 +250,115 @@ def _clean_workbench(value: Any) -> dict[str, Any]:
             "layout": layout,
             "splitRatios": _clean_split_ratios(tab.get("splitRatios")),
         }
-    return {"version": 1, "tabs": tabs}
+        if version == _WORKBENCH_VERSION_CAPABLE:
+            tab_state["mode"] = mode
+        tabs[tab_key] = tab_state
+    return {"version": version, "tabs": tabs}
+
+
+def incoming_workbench_is_capable(workbench: Any) -> bool:
+    """A well-formed version-2 payload declares the folder capability.
+
+    A version-2 payload whose ``tabs`` is not an object is malformed, not
+    capable: treating it as capable would let it clear every group on write.
+    """
+    return (
+        isinstance(workbench, dict)
+        and workbench.get("version") == _WORKBENCH_VERSION_CAPABLE
+        and isinstance(workbench.get("tabs"), dict)
+    )
+
+
+def _validate_incoming_workbench(workbench: Any) -> None:
+    """Reject a lossy version-2 workbench before normalization at the write boundary.
+
+    A version-2 payload declares the folder capability, so its group list is
+    trusted only if it can be stored intact. Anything the lossy normalization
+    below would silently change -- an unknown or missing mode, a member list that
+    would be truncated (side-by-side beyond the four-pane limit, folder beyond
+    the list limit), a non-string member, or a topic claimed by two groups -- is
+    rejected up front so the previous state is preserved. An absent workbench (an
+    unrelated preference update) and version-1 payloads are left to the permissive
+    read normalization, which still treats legacy groups as side-by-side.
+    """
+    if workbench is None or not isinstance(workbench, dict):
+        return
+    if workbench.get("version") != _WORKBENCH_VERSION_CAPABLE:
+        return
+    raw_tabs = workbench.get("tabs")
+    if not isinstance(raw_tabs, dict):
+        raise SidebarStateError(
+            "workbench write rejected: a version-2 workbench requires an object 'tabs' "
+            "mapping; the previous sidebar state was preserved"
+        )
+    if len(raw_tabs) > _MAX_MAP_ITEMS:
+        raise SidebarStateError(
+            f"workbench write rejected: too many groups ({len(raw_tabs)}; "
+            f"max {_MAX_MAP_ITEMS}); the previous sidebar state was preserved"
+        )
+
+    claimed: set[str] = set()
+    for raw_tab in raw_tabs.values():
+        if not isinstance(raw_tab, dict):
+            raise SidebarStateError(
+                "workbench write rejected: each group must be an object; "
+                "the previous sidebar state was preserved"
+            )
+        mode = raw_tab.get("mode")
+        # Version 2 requires an explicit, known mode: a missing or non-string
+        # mode (e.g. []) would be silently read as side-by-side and truncated.
+        if not isinstance(mode, str) or mode not in _WORKBENCH_MODES:
+            raise SidebarStateError(
+                "workbench write rejected: every version-2 group must declare a "
+                "'side-by-side' or 'folder' mode; the previous sidebar state was "
+                "preserved"
+            )
+        raw_pane_keys = raw_tab.get("paneKeys")
+        if not isinstance(raw_pane_keys, list):
+            raise SidebarStateError(
+                "workbench write rejected: a group requires a list of 'paneKeys'; "
+                "the previous sidebar state was preserved"
+            )
+        for key in raw_pane_keys:
+            if not isinstance(key, str):
+                raise SidebarStateError(
+                    "workbench write rejected: group membership must be a list of "
+                    "topic id strings; the previous sidebar state was preserved"
+                )
+        # Effective membership, mirroring the dedup/clean normalization, so the
+        # checks below match what would actually be persisted.
+        effective: list[str] = []
+        seen: set[str] = set()
+        for key in raw_pane_keys:
+            cleaned = key.strip()
+            if not cleaned or cleaned in seen:
+                continue
+            seen.add(cleaned)
+            effective.append(cleaned)
+        # A non-explicit singleton is dropped by normalization and claims nothing,
+        # so it is not a source of ownership conflicts.
+        if not effective or (raw_tab.get("explicit") is not True and len(effective) == 1):
+            continue
+        if mode == _WORKBENCH_MODE_SIDEBY and len(effective) > _MAX_WORKBENCH_PANES:
+            raise SidebarStateError(
+                f"workbench write rejected: a side-by-side group is limited to "
+                f"{_MAX_WORKBENCH_PANES} panes ({len(effective)} given); "
+                "the previous sidebar state was preserved"
+            )
+        if mode == "folder" and len(effective) > _MAX_LIST_ITEMS:
+            raise SidebarStateError(
+                f"workbench write rejected: folder membership too large "
+                f"({len(effective)}; max {_MAX_LIST_ITEMS}); "
+                "the previous sidebar state was preserved"
+            )
+        for key in effective:
+            if key in claimed:
+                raise SidebarStateError(
+                    "workbench write rejected: a topic belongs to exactly one group; "
+                    f"'{key}' appears in more than one group; the previous sidebar "
+                    "state was preserved"
+                )
+        claimed.update(effective)
 
 
 def normalize_webui_sidebar_state(raw: Any) -> dict[str, Any]:
@@ -215,6 +376,11 @@ def normalize_webui_sidebar_state(raw: Any) -> dict[str, Any]:
     state["tags_by_key"] = _clean_tags_by_key(raw.get("tags_by_key"))
     state["collapsed_groups"] = _clean_bool_map(raw.get("collapsed_groups"))
     state["workbench"] = _clean_workbench(raw.get("workbench"))
+    # Preserve the monotonic workbench revision from an existing state (a read);
+    # a fresh write payload carries none and the write path sets it explicitly.
+    raw_revision = raw.get("workbench_revision")
+    if isinstance(raw_revision, int) and not isinstance(raw_revision, bool) and raw_revision >= 0:
+        state["workbench_revision"] = raw_revision
     state["view"] = _clean_view(raw.get("view"))
     updated_at = raw.get("updated_at")
     state["updated_at"] = updated_at if isinstance(updated_at, str) else None
@@ -267,9 +433,22 @@ def write_webui_sidebar_state(raw: dict[str, Any]) -> dict[str, Any]:
         return _write_webui_sidebar_state(raw)
 
 
-def write_webui_sidebar_preferences(raw: dict[str, Any]) -> dict[str, Any]:
-    """Archive-only changes must not rewrite the unchanged preference file."""
+def write_webui_sidebar_preferences(
+    raw: dict[str, Any], base_workbench_revision: int | None = None
+) -> dict[str, Any]:
+    """Archive-only changes must not rewrite the unchanged preference file.
+
+    A workbench (version-bearing) write may carry ``base_workbench_revision``:
+    the revision the client based its edit on. If it is stale (another client
+    advanced the durable workbench since), the write is rejected with a
+    ``StaleWorkbenchError`` (409) rather than overwriting that client's change.
+    """
     with _SIDEBAR_STATE_WRITE_LOCK:
+        incoming_workbench = raw.get("workbench") if isinstance(raw, dict) else None
+        # Validate the explicit workbench before the lossy normalization below so
+        # an invalid or oversize full replacement is rejected (not silently
+        # sliced), preserving the previous state.
+        _validate_incoming_workbench(incoming_workbench)
         target = normalize_webui_sidebar_state(raw)
         current: object = None
         try:
@@ -281,12 +460,74 @@ def write_webui_sidebar_preferences(raw: dict[str, Any]) -> dict[str, Any]:
             # Comparison is optional; the normal write still validates and
             # reports errors, and can replace a missing or damaged file.
             pass
+        current_state = cast(dict[str, Any], current) if isinstance(current, dict) else {}
+        raw_revision = current_state.get("workbench_revision")
+        current_revision = (
+            raw_revision
+            if isinstance(raw_revision, int)
+            and not isinstance(raw_revision, bool)
+            and raw_revision >= 0
+            else 0
+        )
+        durable_workbench = _clean_workbench(current_state.get("workbench"))
+        # A workbench write based on a stale revision is a conflict (409), not a
+        # validation failure: the client refreshes and rebases its pending edits.
+        if incoming_workbench is not None and base_workbench_revision is not None:
+            if base_workbench_revision != current_revision:
+                raise StaleWorkbenchError(
+                    "workbench write rejected: stale workbench revision "
+                    f"(base {base_workbench_revision} != current {current_revision}); "
+                    "the durable workbench changed since this edit was based on it"
+                )
         if isinstance(current, dict) and "archived_keys" not in current:
-            previous_timestamp = cast(dict[str, Any], current).get("updated_at")
+            current_state = cast(dict[str, Any], current)
+            # Once the durable workbench is on the capable (version-2) schema, an
+            # explicit legacy (version-1) full replacement -- including a raw legacy
+            # archived_keys -- must be rejected, not just while folders exist. A
+            # version-2 state with no folders is still a version-2 state: writing
+            # it back as version-1 (or an empty v1 tabs map) would silently
+            # downgrade and erase the group schema. Preference-only updates (no
+            # workbench) keep the durable workbench and apply the change.
+            durable_is_capable = (
+                durable_workbench.get("version") == _WORKBENCH_VERSION_CAPABLE
+            )
+            if durable_is_capable and not incoming_workbench_is_capable(incoming_workbench):
+                if incoming_workbench is not None:
+                    # An explicit legacy (non-capable) full replacement cannot
+                    # represent the saved version-2 workbench. Reject it through
+                    # the RPC rather than clearing or downgrading the groups and
+                    # reporting a false success.
+                    raise SidebarStateError(
+                        "workbench write rejected: the saved sidebar uses the Topic "
+                        "Group workbench schema (version 2) that this client cannot "
+                        "represent; the previous sidebar state was preserved"
+                    )
+                # An unrelated preference update that carries no workbench: keep
+                # the durable workbench and apply the preference change.
+                target["workbench"] = durable_workbench
+            elif incoming_workbench is None:
+                # Preserve existing groups on an unrelated preference update even
+                # before any folder exists, so a partial update never clears them.
+                target["workbench"] = durable_workbench
+            # Bump the revision only when the durable workbench actually changes
+            # (a real workbench edit); a preference-only update that carries the
+            # unchanged workbench does not advance it.
+            if target["workbench"] != durable_workbench:
+                target["workbench_revision"] = current_revision + 1
+            else:
+                target["workbench_revision"] = current_revision
+            previous_timestamp = current_state.get("updated_at")
             if previous_timestamp is None or isinstance(previous_timestamp, str):
                 target["updated_at"] = previous_timestamp
                 if target == current:
                     return target
+        else:
+            # No comparable current state (missing/damaged): the durable
+            # workbench is the empty default, so a non-empty incoming workbench
+            # advances the revision.
+            target["workbench_revision"] = (
+                current_revision + 1 if target["workbench"] != durable_workbench else current_revision
+            )
         return _persist_webui_sidebar_state(target)
 
 
@@ -369,19 +610,30 @@ class WebUISidebarState:
             )
             return {**preferences, "archived_keys": archived}
 
-    async def write(self, raw: dict[str, Any]) -> dict[str, Any]:
+    async def write(
+        self, raw: dict[str, Any], base_workbench_revision: int | None = None
+    ) -> dict[str, Any]:
         # Keep each successful wire snapshot ordered across the two stores.
         async with self._lock:
             await self._readers_drained.wait()
-            return await shield_and_drain(self._write_snapshot(raw))
+            return await shield_and_drain(
+                self._write_snapshot(raw, base_workbench_revision)
+            )
 
-    async def _write_snapshot(self, raw: dict[str, Any]) -> dict[str, Any]:
+    async def _write_snapshot(
+        self, raw: dict[str, Any], base_workbench_revision: int | None = None
+    ) -> dict[str, Any]:
         if self._sessions is None:
-            preferences = await asyncio.to_thread(write_webui_sidebar_preferences, raw)
+            preferences = await asyncio.to_thread(
+                write_webui_sidebar_preferences, raw, base_workbench_revision
+            )
             return {**preferences, "archived_keys": []}
         await ensure_webui_archives_imported(self._sessions)
         preferences, archived = await asyncio.gather(
-            asyncio.to_thread(write_webui_sidebar_preferences, raw), self._sessions.archived_keys(),
+            asyncio.to_thread(
+                write_webui_sidebar_preferences, raw, base_workbench_revision
+            ),
+            self._sessions.archived_keys(),
             return_exceptions=True,
         )
         # Settle both branches before releasing admission, including failed reads.

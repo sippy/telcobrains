@@ -2579,6 +2579,23 @@
       "grid": "Grille",
       "bsp": "BSP",
       "main-stack": "Principal et pile"
+    },
+    "topicGroup": {
+      "aria": "Groupe de sujets : {{title}}",
+      "collapse": "Replier le groupe de sujets {{title}}",
+      "expand": "Déplier le groupe de sujets {{title}}",
+      "memberCount_one": "{{count}} sujet",
+      "memberCount_other": "{{count}} sujets",
+      "create": "Créer un groupe de sujets",
+      "newTopic": "Nouveau sujet dans le groupe",
+      "groupMode": "Mode du groupe",
+      "sideBySide": "Côte à côte",
+      "topicFolder": "Dossier de sujets",
+      "moveOutToConvert_one": "Déplacez {{count}} sujet pour passer en côte à côte (maximum 4).",
+      "moveOutToConvert_other": "Déplacez {{count}} sujets pour passer en côte à côte (maximum 4).",
+      "removeFromGroup": "Retirer du groupe",
+      "ungroup": "Supprimer le groupe de sujets",
+      "changeFailed": "Impossible d'appliquer la modification"
     }
   },
   "toast": {

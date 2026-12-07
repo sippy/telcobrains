@@ -440,7 +440,7 @@ describe("ChatList", () => {
     expect(screen.queryByRole("menuitem", { name: "Target pane" }))
       .not.toBeInTheDocument();
     const fullTarget = await screen.findByRole("menuitem", {
-      name: "Existing group 4/4",
+      name: "Existing group Full (4/4)",
     });
     expect(fullTarget).toHaveAttribute("aria-disabled", "true");
     fireEvent.click(fullTarget);
@@ -1728,5 +1728,114 @@ describe("ChatList", () => {
 
     expect(regionNames).toEqual(["project-a", "project-b", "Topics"]);
     expect(screen.getAllByText("Projects")).toHaveLength(1);
+  });
+
+  it("shows a topic folder's plain member count and blocks conversion past four", async () => {
+    const onSetTabMode = vi.fn();
+    render(
+      <ChatList
+        sessions={[
+          session({ chatId: "f1", title: "Alpha" }),
+          session({ chatId: "f2", title: "Beta" }),
+          session({ chatId: "f3", title: "Gamma" }),
+          session({ chatId: "f4", title: "Delta" }),
+          session({ chatId: "f5", title: "Epsilon" }),
+        ]}
+        activeKey="websocket:f1"
+        paneGroups={{
+          "websocket:f1": {
+            tabKey: "tab:folder",
+            title: "Design folder",
+            mode: "folder",
+            activePaneKey: "websocket:f1",
+            panes: [
+              { key: "websocket:f1", chatId: "f1", title: "Alpha" },
+              { key: "websocket:f2", chatId: "f2", title: "Beta" },
+              { key: "websocket:f3", chatId: "f3", title: "Gamma" },
+              { key: "websocket:f4", chatId: "f4", title: "Delta" },
+              { key: "websocket:f5", chatId: "f5", title: "Epsilon" },
+            ],
+          },
+        }}
+        onSelect={vi.fn()}
+        onRequestDelete={vi.fn()}
+        onTogglePin={vi.fn()}
+        onRequestRename={vi.fn()}
+        onToggleArchive={vi.fn()}
+        onSetTabMode={onSetTabMode}
+      />,
+    );
+
+    const header = screen.getByRole("button", { name: "Group: Alpha" });
+    expect(header).toHaveTextContent("5 topics");
+    expect(header).not.toHaveTextContent("5/4");
+
+    fireEvent.contextMenu(header.closest("[data-workbench-tab]")!);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Group mode" }));
+    const sideBySide = await screen.findByRole("menuitemradio", { name: /Side-by-side/ });
+    expect(sideBySide).toHaveAttribute("aria-disabled", "true");
+    expect(sideBySide).toHaveTextContent("Move 1 topic out to switch to side-by-side (maximum 4)");
+    expect(screen.getByRole("menuitemradio", { name: "Topic folder" })).toBeChecked();
+    expect(onSetTabMode).not.toHaveBeenCalled();
+  });
+
+  it("converts a side-by-side group to a folder through the mode menu", async () => {
+    const onSetTabMode = vi.fn();
+    render(
+      <ChatList
+        sessions={[
+          session({ chatId: "g1", title: "One" }),
+          session({ chatId: "g2", title: "Two" }),
+        ]}
+        activeKey="websocket:g1"
+        paneGroups={{
+          "websocket:g1": {
+            tabKey: "tab:group",
+            title: "Side group",
+            mode: "side-by-side",
+            activePaneKey: "websocket:g1",
+            panes: [
+              { key: "websocket:g1", chatId: "g1", title: "One" },
+              { key: "websocket:g2", chatId: "g2", title: "Two" },
+            ],
+          },
+        }}
+        onSelect={vi.fn()}
+        onRequestDelete={vi.fn()}
+        onTogglePin={vi.fn()}
+        onRequestRename={vi.fn()}
+        onToggleArchive={vi.fn()}
+        onSetTabMode={onSetTabMode}
+      />,
+    );
+
+    const header = screen.getByRole("button", { name: "Group: One" });
+    fireEvent.contextMenu(header.closest("[data-workbench-tab]")!);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Group mode" }));
+    const topicFolder = await screen.findByRole("menuitemradio", { name: "Topic folder" });
+    expect(topicFolder).not.toBeChecked();
+    fireEvent.click(topicFolder);
+    expect(onSetTabMode).toHaveBeenCalledWith("tab:group", "folder");
+  });
+
+  it("offers create topic group from a standalone topic", async () => {
+    const onCreateFolderGroup = vi.fn();
+    render(
+      <ChatList
+        sessions={[session({ chatId: "solo", title: "Standalone" })]}
+        activeKey="websocket:solo"
+        onSelect={vi.fn()}
+        onRequestDelete={vi.fn()}
+        onTogglePin={vi.fn()}
+        onRequestRename={vi.fn()}
+        onToggleArchive={vi.fn()}
+        onCreateFolderGroup={onCreateFolderGroup}
+      />,
+    );
+
+    const row = screen.getByRole("button", { name: "Standalone" }).closest("[data-chat-row]")!;
+    fireEvent.contextMenu(row);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Create topic group" }));
+    expect(onCreateFolderGroup).toHaveBeenCalledWith("websocket:solo");
   });
 });

@@ -162,6 +162,10 @@ interface ThreadComposerProps {
   inputAriaLabel?: string;
   expandable?: boolean;
   compactWhenIdle?: boolean;
+  // True when this composer belongs to the active pane. Non-active pane composers
+  // (side-by-side groups, mobile hidden panes) must not auto-grab focus on mount,
+  // otherwise mounting them re-activates their pane via the workbench focus capture.
+  active?: boolean;
   isStreaming?: boolean;
   activeTurnId?: string | null;
   completedTurnIds?: readonly string[];
@@ -458,6 +462,7 @@ export function ThreadComposer({
   inputAriaLabel,
   expandable = true,
   compactWhenIdle = false,
+  active = true,
   isStreaming = false,
   activeTurnId = null,
   completedTurnIds,
@@ -774,15 +779,36 @@ export function ThreadComposer({
     onDrop,
   } = useClipboardAndDrop(addFiles);
 
+  // Auto-focus runs on (a) the initial mount when the composer is active and
+  // enabled, and (b) a disabled -> enabled transition (interactionDisabled
+  // flipping true -> false while the pane is active and unchanged) — e.g. after
+  // a send completes or is refused, refocus the composer so the user can
+  // retry. It must NOT steal focus on an inactive -> active pane switch (the
+  // user's current input in another pane is interrupted). Explicit focus
+  // requests (focusRequest) drive later focus independently.
+  const autoFocusedOnMountRef = useRef(false);
+  const prevActiveRef = useRef(active);
+  const prevInteractionDisabledRef = useRef(interactionDisabled);
   useEffect(() => {
-    if (compactWhenIdle || interactionDisabled || hasTouchPrimaryPointer || (workspaceError && showProjectPicker)) {
+    const isMount = !autoFocusedOnMountRef.current;
+    const isPaneSwitch = prevActiveRef.current !== active && active;
+    const becameEnabled = prevInteractionDisabledRef.current && !interactionDisabled;
+    prevActiveRef.current = active;
+    prevInteractionDisabledRef.current = interactionDisabled;
+    autoFocusedOnMountRef.current = true;
+    if (!active) return;
+    if (interactionDisabled) return;
+    // A pane switch never steals focus; otherwise only the initial mount or a
+    // disabled -> enabled transition may focus.
+    if (isPaneSwitch || (!isMount && !becameEnabled)) return;
+    if (compactWhenIdle || hasTouchPrimaryPointer || (workspaceError && showProjectPicker)) {
       return;
     }
     const el = textareaRef.current;
     if (!el) return;
     const id = requestAnimationFrame(() => el.focus());
     return () => cancelAnimationFrame(id);
-  }, [compactWhenIdle, hasTouchPrimaryPointer, interactionDisabled, showProjectPicker, workspaceError]);
+  }, [active, compactWhenIdle, hasTouchPrimaryPointer, interactionDisabled, showProjectPicker, workspaceError]);
 
   useEffect(() => () => {
     if (blurFrame.current !== null) cancelAnimationFrame(blurFrame.current);

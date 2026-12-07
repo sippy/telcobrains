@@ -2579,6 +2579,23 @@
       "grid": "Cuadrícula",
       "bsp": "BSP",
       "main-stack": "Principal y pila"
+    },
+    "topicGroup": {
+      "aria": "Grupo de temas: {{title}}",
+      "collapse": "Plegar grupo de temas {{title}}",
+      "expand": "Desplegar grupo de temas {{title}}",
+      "memberCount_one": "{{count}} tema",
+      "memberCount_other": "{{count}} temas",
+      "create": "Crear grupo de temas",
+      "newTopic": "Nuevo tema en el grupo",
+      "groupMode": "Modo del grupo",
+      "sideBySide": "Lado a lado",
+      "topicFolder": "Carpeta de temas",
+      "moveOutToConvert_one": "Mueve {{count}} tema para cambiar a lado a lado (máximo 4).",
+      "moveOutToConvert_other": "Mueve {{count}} temas para cambiar a lado a lado (máximo 4).",
+      "removeFromGroup": "Quitar del grupo",
+      "ungroup": "Eliminar grupo de temas",
+      "changeFailed": "No se pudo aplicar el cambio"
     }
   },
   "toast": {

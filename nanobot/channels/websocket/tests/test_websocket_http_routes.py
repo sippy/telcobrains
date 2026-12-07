@@ -2541,6 +2541,115 @@ async def test_webui_sidebar_state_routes_are_config_dir_scoped(
 
 
 @pytest.mark.asyncio
+async def test_sidebar_update_signals_stale_rejection_over_rpc(
+    bus: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("nanobot.config.paths.get_data_dir", lambda: tmp_path)
+    sm = _seed_session(tmp_path, key="websocket:sidebar")
+    channel = _ch(bus, session_manager=sm, port=29912)
+    server_task = asyncio.create_task(channel.start())
+    try:
+        token = channel.gateway.tokens.issue_api_token(300)
+        auth = {"Authorization": f"Bearer {token}"}
+        base = "http://127.0.0.1:29912/api/webui/sidebar-state"
+        folder_keys = [f"websocket:m{i}" for i in range(20)]
+        default_view = {"density": "comfortable", "show_archived": False, "sort": "updated_desc"}
+
+        # A capable (v2) client creates a Topic Group folder with >4 members.
+        created = await _webui_mutate(
+            channel,
+            "sidebar.update",
+            {
+                "state": {
+                    "view": default_view,
+                    "workbench": {
+                        "version": 2,
+                        "tabs": {
+                            "folder:design": {
+                                "mode": "folder",
+                                "explicit": True,
+                                "paneKeys": folder_keys,
+                            },
+                        },
+                    },
+                }
+            },
+        )
+        assert created.status_code == 200
+        assert created.result["workbench"]["tabs"]["folder:design"]["paneKeys"] == folder_keys
+
+        # A legacy (v1) full replacement cannot represent the folder: the RPC
+        # must report a rejection (400), not a false success, and preserve state.
+        stale = await _webui_mutate(
+            channel,
+            "sidebar.update",
+            {
+                "state": {
+                    "view": default_view,
+                    "workbench": {
+                        "version": 1,
+                        "tabs": {
+                            "folder:design": {"explicit": True, "paneKeys": folder_keys[:4]},
+                        },
+                    },
+                }
+            },
+        )
+        assert stale.status_code == 400
+        assert "folder" in (stale.message or "").lower()
+        after_stale = await _http_get(base, headers=auth)
+        assert after_stale.json()["workbench"]["tabs"]["folder:design"]["paneKeys"] == folder_keys
+
+        # A version-2 side-by-side group presenting more than four members would
+        # be silently truncated; the RPC must reject it and keep the folder.
+        oversize = await _webui_mutate(
+            channel,
+            "sidebar.update",
+            {
+                "state": {
+                    "workbench": {
+                        "version": 2,
+                        "tabs": {
+                            "folder:design": {
+                                "mode": "side-by-side",
+                                "explicit": True,
+                                "paneKeys": folder_keys,
+                            },
+                        },
+                    }
+                }
+            },
+        )
+        assert oversize.status_code == 400
+        after_oversize = await _http_get(base, headers=auth)
+        assert after_oversize.json()["workbench"]["tabs"]["folder:design"]["paneKeys"] == folder_keys
+
+        # A malformed v2 workbench is also rejected rather than clearing groups.
+        malformed = await _webui_mutate(
+            channel,
+            "sidebar.update",
+            {"state": {"workbench": {"version": 2, "tabs": [1, 2, 3]}}},
+        )
+        assert malformed.status_code == 400
+        after_malformed = await _http_get(base, headers=auth)
+        assert after_malformed.json()["workbench"]["tabs"]["folder:design"]["paneKeys"] == folder_keys
+
+        # An unrelated preference update (no workbench) still succeeds and keeps
+        # the folder intact.
+        pref = await _webui_mutate(
+            channel,
+            "sidebar.update",
+            {"state": {"view": {"density": "compact"}}},
+        )
+        assert pref.status_code == 200
+        assert pref.result["view"]["density"] == "compact"
+        assert pref.result["workbench"]["tabs"]["folder:design"]["paneKeys"] == folder_keys
+    finally:
+        await channel.stop()
+        await server_task
+
+
+@pytest.mark.asyncio
 async def test_session_delete_removes_canonical_and_display_history(history,
     bus: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

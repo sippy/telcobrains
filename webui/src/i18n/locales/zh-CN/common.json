@@ -2761,6 +2761,23 @@
       "grid": "网格",
       "bsp": "BSP",
       "main-stack": "主次排列"
+    },
+    "topicGroup": {
+      "aria": "主题分组：{{title}}",
+      "collapse": "折叠主题分组「{{title}}」",
+      "expand": "展开主题分组「{{title}}」",
+      "memberCount_one": "{{count}} 个主题",
+      "memberCount_other": "{{count}} 个主题",
+      "create": "创建主题分组",
+      "newTopic": "在分组中新建主题",
+      "groupMode": "分组模式",
+      "sideBySide": "并排",
+      "topicFolder": "主题文件夹",
+      "moveOutToConvert_one": "移出 {{count}} 个主题以切换为并排（最多 4 个）。",
+      "moveOutToConvert_other": "移出 {{count}} 个主题以切换为并排（最多 4 个）。",
+      "removeFromGroup": "移出分组",
+      "ungroup": "删除主题分组",
+      "changeFailed": "无法应用此更改"
     }
   },
   "toast": {

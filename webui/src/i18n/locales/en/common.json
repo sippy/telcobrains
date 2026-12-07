@@ -2761,6 +2761,23 @@
       "grid": "Grid",
       "bsp": "BSP",
       "main-stack": "Main and stack"
+    },
+    "topicGroup": {
+      "aria": "Topic group: {{title}}",
+      "collapse": "Collapse topic group {{title}}",
+      "expand": "Expand topic group {{title}}",
+      "memberCount_one": "{{count}} topic",
+      "memberCount_other": "{{count}} topics",
+      "create": "Create topic group",
+      "newTopic": "New topic in group",
+      "groupMode": "Group mode",
+      "sideBySide": "Side-by-side",
+      "topicFolder": "Topic folder",
+      "moveOutToConvert_one": "Move {{count}} topic out to switch to side-by-side (maximum 4).",
+      "moveOutToConvert_other": "Move {{count}} topics out to switch to side-by-side (maximum 4).",
+      "removeFromGroup": "Remove from group",
+      "ungroup": "Delete topic group",
+      "changeFailed": "Couldn't apply this change"
     }
   },
   "toast": {

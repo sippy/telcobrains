@@ -2579,6 +2579,23 @@
       "grid": "Lưới",
       "bsp": "BSP",
       "main-stack": "Chính và phụ"
+    },
+    "topicGroup": {
+      "aria": "Nhóm chủ đề: {{title}}",
+      "collapse": "Thu gọn nhóm chủ đề {{title}}",
+      "expand": "Mở rộng nhóm chủ đề {{title}}",
+      "memberCount_one": "{{count}} chủ đề",
+      "memberCount_other": "{{count}} chủ đề",
+      "create": "Tạo nhóm chủ đề",
+      "newTopic": "Chủ đề mới trong nhóm",
+      "groupMode": "Chế độ nhóm",
+      "sideBySide": "Cạnh nhau",
+      "topicFolder": "Thư mục chủ đề",
+      "moveOutToConvert_one": "Di chuyển {{count}} chủ đề để chuyển sang cạnh nhau (tối đa 4).",
+      "moveOutToConvert_other": "Di chuyển {{count}} chủ đề để chuyển sang cạnh nhau (tối đa 4).",
+      "removeFromGroup": "Xóa khỏi nhóm",
+      "ungroup": "Xóa nhóm chủ đề",
+      "changeFailed": "Không thể áp dụng thay đổi này"
     }
   },
   "toast": {

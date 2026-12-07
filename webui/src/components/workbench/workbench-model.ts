@@ -1,12 +1,14 @@
 import type {
   WorkbenchLayout,
   WorkbenchState,
+  WorkbenchTabMode,
   WorkbenchTabState,
 } from "@/lib/types";
 
 export type {
   WorkbenchLayout,
   WorkbenchState,
+  WorkbenchTabMode,
   WorkbenchTabState,
 } from "@/lib/types";
 
@@ -19,6 +21,8 @@ const WORKBENCH_LAYOUTS = [
   "bsp",
   "main-stack",
 ] as const;
+
+const WORKBENCH_TAB_MODES = ["side-by-side", "folder"] as const;
 
 export interface WorkbenchTabMatch {
   tabKey: string;
@@ -38,6 +42,17 @@ export const EMPTY_WORKBENCH_STATE: WorkbenchState = {
 function isLayout(value: unknown): value is WorkbenchLayout {
   return typeof value === "string"
     && (WORKBENCH_LAYOUTS as readonly string[]).includes(value);
+}
+
+function isTabMode(value: unknown): value is WorkbenchTabMode {
+  return typeof value === "string"
+    && (WORKBENCH_TAB_MODES as readonly string[]).includes(value);
+}
+
+// A folder keeps its full ordered membership; a side-by-side group is bounded
+// by the pane limit.
+function membershipCap(mode: WorkbenchTabMode): number {
+  return mode === "folder" ? Number.MAX_SAFE_INTEGER : MAX_WORKBENCH_PANES;
 }
 
 function uniqueKeys(value: unknown): string[] {
@@ -61,19 +76,26 @@ function normalizeSplitRatios(value: unknown): number[] {
     .map((ratio) => Number(Math.min(0.95, Math.max(0.05, ratio)).toFixed(4)));
 }
 
-function normalizeTab(value: unknown): WorkbenchTabState {
+function normalizeTab(value: unknown, version: 1 | 2): WorkbenchTabState {
   const candidate = value && typeof value === "object"
     ? value as Partial<WorkbenchTabState>
     : {};
-  const paneKeys = uniqueKeys(candidate.paneKeys).slice(0, MAX_WORKBENCH_PANES);
+  // Version 1 predates modes; any v1 tab (or unknown mode) reads as a
+  // side-by-side group, preserving the legacy four-pane semantics.
+  const mode: WorkbenchTabMode = version === 1 || !isTabMode(candidate.mode)
+    ? "side-by-side"
+    : candidate.mode;
+  const paneKeys = uniqueKeys(candidate.paneKeys).slice(0, membershipCap(mode));
   const requestedLayoutPaneKeys = uniqueKeys(candidate.layoutPaneKeys)
     .filter((key) => paneKeys.includes(key));
+  // A folder keeps its full ordered membership (no arbitrary four-item cap); a
+  // side-by-side group is bounded by the visible pane limit.
   const layoutPaneKeys = [
     ...requestedLayoutPaneKeys,
     ...paneKeys.filter((key) => !requestedLayoutPaneKeys.includes(key)),
-  ];
+  ].slice(0, membershipCap(mode));
   const title = normalizeTitle(candidate.title);
-  return {
+  const tab: WorkbenchTabState = {
     explicit: candidate.explicit === true || title !== null,
     title,
     paneKeys,
@@ -81,6 +103,8 @@ function normalizeTab(value: unknown): WorkbenchTabState {
     layout: isLayout(candidate.layout) ? candidate.layout : "columns",
     splitRatios: normalizeSplitRatios(candidate.splitRatios),
   };
+  if (version === 2) tab.mode = mode;
+  return tab;
 }
 
 function standaloneTabKeyBase(paneKey: string): string {
@@ -117,18 +141,35 @@ export function normalizeWorkbenchState(raw: unknown): WorkbenchState {
     return EMPTY_WORKBENCH_STATE;
   }
   const parsed = raw as { version?: unknown; tabs?: unknown };
-  if (parsed.version !== 1 || !parsed.tabs
+  const version = parsed.version === 2 ? 2 : parsed.version === 1 ? 1 : null;
+  if (version === null || !parsed.tabs
     || typeof parsed.tabs !== "object" || Array.isArray(parsed.tabs)) {
     return EMPTY_WORKBENCH_STATE;
   }
   return {
-    version: 1,
+    version,
     tabs: Object.fromEntries(
       Object.entries(parsed.tabs)
-        .map(([tabKey, tab]) => [tabKey, normalizeTab(tab)] as const)
+        .map(([tabKey, tab]) => [tabKey, normalizeTab(tab, version)] as const)
         .filter(([, tab]) => tab.paneKeys.length > 1 || tab.explicit),
     ),
   };
+}
+
+export function isCapableWorkbench(state: WorkbenchState): boolean {
+  return state.version === 2;
+}
+
+// Upgrade a version-1 state to the capability-checked version-2 schema, adding
+// the mode discriminator (all legacy groups are side-by-side) without altering
+// membership or layout.
+export function migrateWorkbenchState(state: WorkbenchState): WorkbenchState {
+  if (state.version === 2) return state;
+  const tabs: Record<string, WorkbenchTabState> = {};
+  for (const [tabKey, tab] of Object.entries(state.tabs)) {
+    tabs[tabKey] = { ...tab, mode: "side-by-side" };
+  }
+  return { version: 2, tabs };
 }
 
 export function workbenchTab(
@@ -160,7 +201,7 @@ function updateTab(
   const next = update(current);
   if (next === current) return state;
   return {
-    version: 1,
+    version: state.version,
     tabs: {
       ...state.tabs,
       [tabKey]: next,
@@ -177,7 +218,7 @@ export function addWorkbenchPane(
   const target = workbenchTabForPane(state, anchorPaneKey);
   if (state.tabs[target.tabKey]) return attachWorkbenchPane(state, target.tabKey, paneKey);
   const withTarget = {
-    version: 1 as const,
+    version: state.version,
     tabs: {
       ...state.tabs,
       [target.tabKey]: target.tab,
@@ -199,12 +240,99 @@ export function createWorkbenchTab(
     ));
   }
   return {
-    version: 1,
+    version: state.version,
     tabs: {
       ...state.tabs,
       [match.tabKey]: { ...match.tab, explicit: true },
     },
   };
+}
+
+export function isFolderGroup(tab: WorkbenchTabState): boolean {
+  return tab.mode === "folder";
+}
+
+// A topic folder can convert back to side-by-side only while it holds at most
+// the four-pane limit; five or more members must be moved out first.
+export function canConvertToSideBySide(tab: WorkbenchTabState): boolean {
+  return tab.paneKeys.length <= MAX_WORKBENCH_PANES;
+}
+
+export function sideBySideOverflowCount(tab: WorkbenchTabState): number {
+  return Math.max(0, tab.paneKeys.length - MAX_WORKBENCH_PANES);
+}
+
+// Give every group an explicit mode so a version-2 state is well-formed (a
+// capable client is required to declare a mode on each group on save).
+function withExplicitModes(state: WorkbenchState): Record<string, WorkbenchTabState> {
+  const tabs: Record<string, WorkbenchTabState> = {};
+  for (const [tabKey, tab] of Object.entries(state.tabs)) {
+    tabs[tabKey] = tab.mode === undefined
+      ? { ...tab, mode: "side-by-side" }
+      : tab;
+  }
+  return tabs;
+}
+
+// Convert a group between side-by-side and topic folder, preserving its id,
+// name, member order, layout and running topics. Introducing a folder makes
+// the state capable (version 2) with an explicit mode on every group.
+export function setWorkbenchTabMode(
+  state: WorkbenchState,
+  tabKey: string,
+  mode: WorkbenchTabMode,
+): WorkbenchState {
+  const current = state.tabs[tabKey];
+  if (!current || current.mode === mode) return state;
+  // Converting a topic folder to side-by-side would silently truncate its
+  // membership to MAX_WORKBENCH_PANES on the next normalization (losing panes).
+  // Refuse the conversion when the folder exceeds the four-pane cap; the caller
+  // must dissolve/attach members down to the cap first.
+  if (mode === "side-by-side" && current.paneKeys.length > MAX_WORKBENCH_PANES) {
+    return state;
+  }
+  const tabs = withExplicitModes(state);
+  return {
+    version: 2,
+    tabs: { ...tabs, [tabKey]: { ...tabs[tabKey], mode } },
+  };
+}
+
+// Create a topic folder from a topic: the topic becomes the folder's first
+// (and only) member, leaving any group it previously belonged to.
+export function createFolderGroup(
+  state: WorkbenchState,
+  paneKey: string,
+): WorkbenchState {
+  if (!paneKey) return state;
+  const tabs: Record<string, WorkbenchTabState> = {};
+  for (const [tabKey, tab] of Object.entries(state.tabs)) {
+    if (!tab.paneKeys.includes(paneKey)) {
+      tabs[tabKey] = tab.mode === undefined ? { ...tab, mode: "side-by-side" } : tab;
+      continue;
+    }
+    const paneKeys = tab.paneKeys.filter((key) => key !== paneKey);
+    const layoutPaneKeys = tab.layoutPaneKeys.filter((key) => key !== paneKey);
+    if (paneKeys.length === 0 || (!tab.explicit && paneKeys.length === 1)) continue;
+    tabs[tabKey] = {
+      ...tab,
+      mode: tab.mode === undefined ? "side-by-side" : tab.mode,
+      paneKeys,
+      layoutPaneKeys,
+      splitRatios: [],
+    };
+  }
+  const folderKey = availableStandaloneTabKey(tabs, paneKey);
+  tabs[folderKey] = {
+    explicit: true,
+    title: null,
+    mode: "folder",
+    paneKeys: [paneKey],
+    layoutPaneKeys: [paneKey],
+    layout: "columns",
+    splitRatios: [],
+  };
+  return { version: 2, tabs };
 }
 
 export function detachWorkbenchPane(
@@ -217,7 +345,7 @@ export function detachWorkbenchPane(
   if (tab.paneKeys.length === 1) {
     const tabs = { ...state.tabs };
     delete tabs[tabKey];
-    return { version: 1, tabs };
+    return { version: state.version, tabs };
   }
 
   const paneKeys = tab.paneKeys.filter((key) => key !== paneKey);
@@ -232,7 +360,7 @@ export function detachWorkbenchPane(
   if (nextTab.explicit || paneKeys.length > 1) tabs[tabKey] = nextTab;
   else delete tabs[tabKey];
   return {
-    version: 1,
+    version: state.version,
     tabs,
   };
 }
@@ -245,7 +373,7 @@ export function dissolveWorkbenchTab(
   if (!tab) return state;
   const tabs = { ...state.tabs };
   delete tabs[tabKey];
-  return { version: 1, tabs };
+  return { version: state.version, tabs };
 }
 
 export function attachWorkbenchPane(
@@ -265,7 +393,14 @@ export function attachWorkbenchPane(
   if (sourceTabKey === targetTabKey) {
     return state;
   }
-  if (!target.paneKeys.includes(paneKey) && target.paneKeys.length >= MAX_WORKBENCH_PANES) {
+  // A topic-folder has no product membership cap; only a side-by-side group is
+  // limited to four panes. Check capacity before detaching from the source.
+  const targetIsFolder = target.mode === "folder";
+  if (
+    !targetIsFolder
+    && !target.paneKeys.includes(paneKey)
+    && target.paneKeys.length >= MAX_WORKBENCH_PANES
+  ) {
     return state;
   }
 
@@ -299,7 +434,7 @@ export function attachWorkbenchPane(
     layoutPaneKeys,
     splitRatios: [],
   };
-  return { version: 1, tabs };
+  return { version: state.version, tabs };
 }
 
 export function renameWorkbenchTab(
@@ -365,17 +500,20 @@ export function reconcileWorkbench(
   const claimedPaneKeys = new Set<string>();
 
   for (const [tabKey, tab] of Object.entries(state.tabs)) {
+    const mode: WorkbenchTabMode = tab.mode === "folder" ? "folder" : "side-by-side";
     const paneKeys = tab.paneKeys
       .filter((key) => validKeys.has(key) && !claimedPaneKeys.has(key))
-      .slice(0, MAX_WORKBENCH_PANES);
+      .slice(0, membershipCap(mode));
     if (paneKeys.length === 0) continue;
     const nextTab = {
       ...tab,
       paneKeys,
+      // A folder keeps its full ordered membership (no arbitrary four-item cap);
+      // a side-by-side group is bounded by the visible pane limit.
       layoutPaneKeys: [
         ...tab.layoutPaneKeys.filter((key) => paneKeys.includes(key)),
         ...paneKeys.filter((key) => !tab.layoutPaneKeys.includes(key)),
-      ],
+      ].slice(0, membershipCap(mode)),
       splitRatios: paneKeys.length === tab.paneKeys.length
         && paneKeys.every((key, index) => key === tab.paneKeys[index])
         ? tab.splitRatios
@@ -388,7 +526,7 @@ export function reconcileWorkbench(
 
   return JSON.stringify(state.tabs) === JSON.stringify(tabs)
     ? state
-    : { version: 1, tabs };
+    : { version: state.version, tabs };
 }
 
 export function orderWorkbenchTabs(

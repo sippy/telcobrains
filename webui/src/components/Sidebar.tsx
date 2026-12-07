@@ -57,6 +57,9 @@ interface SidebarProps {
     paneKey: string,
     tabKey: string,
   ) => void;
+  onCreateFolderGroup?: (paneKey: string) => void;
+  onSetTabMode?: (tabKey: string, mode: "side-by-side" | "folder") => void;
+  onNewTopicInGroup?: (tabKey: string) => void;
   onToggleGroup: (groupId: string) => void;
   onRequestRenameProject: (projectKey: string, label: string) => void;
   onNewChatInProject: (projectPath: string, projectName: string) => void;
@@ -275,6 +278,9 @@ export function Sidebar(props: SidebarProps) {
             onDetachPane={props.onDetachPane}
             onDissolveTab={props.onDissolveTab}
             onAttachPane={props.onAttachPane}
+            onCreateFolderGroup={props.onCreateFolderGroup}
+            onSetTabMode={props.onSetTabMode}
+            onNewTopicInGroup={props.onNewTopicInGroup}
             onToggleGroup={props.onToggleGroup}
             onRequestRenameProject={props.onRequestRenameProject}
             onNewChatInProject={props.onNewChatInProject}

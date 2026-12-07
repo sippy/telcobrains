@@ -70,7 +70,17 @@ Each topic in the sidebar keeps its own history, title, project folder, and link
 
 Open a topic's menu and choose **Create group** to arrange up to four topics side by side. Use **Add pane** in the header to start another topic alongside it, or drag an existing topic into the group.
 
-Selecting a pane targets the composer at that topic. Grouping only arranges panes—it does not merge topic histories. To pull context from another topic, mention it with `@`.
+ Selecting a pane targets the composer at that topic. Grouping only arranges panes—it does not merge topic histories. To pull context from another topic, mention it with `@`.
+
+### Topic groups
+
+A **Topic group** is a named, collapsible folder of topics for organizing the sidebar. Unlike a side-by-side group, it has no pane limit and no split/layout controls: selecting a member opens just that one topic in the ordinary full-width thread view, and expanding or collapsing the folder never switches the active chat.
+
+- **Create:** Open a topic's menu and choose **Create topic group** to make a folder with that topic as its first member.
+- **Add or move:** Use **Move to…** (or drag and drop) to move an existing topic in or out. A topic belongs to exactly one group at a time.
+- **Switch mode:** A group's menu offers **Group mode → Side-by-side / Topic folder** to convert between the two. Converting a folder back to side-by-side is only allowed while it holds four or fewer topics; for more it stays available but disabled (for example, “Move 2 topics out to switch to side-by-side (maximum 4)”). Converting never drops or reorders topics you didn't ask it to move.
+
+Grouping or reorganizing topics never changes a topic's ID, history, project directory, permissions, model, draft, or any running turn.
 
 ### Model options for a topic
 

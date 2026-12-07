@@ -2579,6 +2579,23 @@
       "grid": "Kisi",
       "bsp": "BSP",
       "main-stack": "Utama dan tumpukan"
+    },
+    "topicGroup": {
+      "aria": "Grup topik: {{title}}",
+      "collapse": "Lipat grup topik {{title}}",
+      "expand": "Buka grup topik {{title}}",
+      "memberCount_one": "{{count}} topik",
+      "memberCount_other": "{{count}} topik",
+      "create": "Buat grup topik",
+      "newTopic": "Topik baru di grup",
+      "groupMode": "Mode grup",
+      "sideBySide": "Sampingan",
+      "topicFolder": "Folder topik",
+      "moveOutToConvert_one": "Pindahkan {{count}} topik untuk beralih ke sampingan (maksimal 4).",
+      "moveOutToConvert_other": "Pindahkan {{count}} topik untuk beralih ke sampingan (maksimal 4).",
+      "removeFromGroup": "Keluarkan dari grup",
+      "ungroup": "Hapus grup topik",
+      "changeFailed": "Gagal menerapkan perubahan ini"
     }
   },
   "toast": {

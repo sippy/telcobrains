@@ -15,7 +15,10 @@ import {
   ArchiveRestore,
   AlertTriangle,
   ChevronDown,
+  Folder,
+  FolderOpen,
   ListChecks,
+  Lock,
   MessageCircleDashed,
   MoreHorizontal,
   MoveRight,
@@ -39,6 +42,8 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuSub,
   DropdownMenuSubContent,
   DropdownMenuSubTrigger,
@@ -172,6 +177,7 @@ interface PaneGroupTarget {
   title: string;
   paneCount: number;
   atCapacity: boolean;
+  isFolder?: boolean;
 }
 
 export interface SidebarPaneGroup {
@@ -179,6 +185,7 @@ export interface SidebarPaneGroup {
   title: string;
   activePaneKey: string;
   visible?: boolean;
+  mode?: "side-by-side" | "folder";
   panes: Array<{
     key: string;
     chatId: string;
@@ -197,8 +204,10 @@ function droppablePaneKey(
   dataTransfer: DataTransfer,
   group: SidebarPaneGroup,
 ): string | null {
-  if (group.panes.length >= MAX_WORKBENCH_PANES
-    || !hasDraggedSession(dataTransfer)) return null;
+  // A topic folder has no membership cap; only a side-by-side group is limited.
+  const atCapacity = group.mode !== "folder"
+    && group.panes.length >= MAX_WORKBENCH_PANES;
+  if (atCapacity || !hasDraggedSession(dataTransfer)) return null;
   const paneKey = readDraggedSession(dataTransfer);
   if (!paneKey || group.panes.some((pane) => pane.key === paneKey)) return null;
   return paneKey;
@@ -246,6 +255,9 @@ interface ChatListProps {
     paneKey: string,
     tabKey: string,
   ) => void;
+  onCreateFolderGroup?: (paneKey: string) => void;
+  onSetTabMode?: (tabKey: string, mode: "side-by-side" | "folder") => void;
+  onNewTopicInGroup?: (tabKey: string) => void;
   onToggleGroup?: (groupId: string) => void;
   onRequestRenameProject?: (projectKey: string, label: string) => void;
   onNewChatInProject?: (projectPath: string, projectName: string) => void;
@@ -289,6 +301,9 @@ export const ChatList = memo(function ChatList({
   onDetachPane,
   onDissolveTab,
   onAttachPane,
+  onCreateFolderGroup,
+  onSetTabMode,
+  onNewTopicInGroup,
   onToggleGroup,
   onRequestRenameProject,
   onNewChatInProject,
@@ -420,12 +435,14 @@ export const ChatList = memo(function ChatList({
   const paneGroupTargets = useMemo(() => Array.from(new Map(
     Object.values(paneGroups)
       .filter((group) => group.visible ?? group.panes.length > 1)
-      .map((group) => [group.tabKey, {
-        key: group.tabKey,
-        title: group.title,
-        paneCount: group.panes.length,
-        atCapacity: group.panes.length >= MAX_WORKBENCH_PANES,
-      }]),
+       .map((group) => [group.tabKey, {
+         key: group.tabKey,
+         title: group.title,
+         paneCount: group.panes.length,
+         atCapacity: group.mode !== "folder"
+           && group.panes.length >= MAX_WORKBENCH_PANES,
+         isFolder: group.mode === "folder",
+       }]),
   ).values()), [paneGroups]);
   const labels = useMemo<ChatGroupLabels>(() => ({
     pinned: t("chat.groups.pinned"),
@@ -882,6 +899,13 @@ export const ChatList = memo(function ChatList({
                                 deleteSelectionMode={deleteSelectionMode}
                                 selected={tabSelected}
                                 partiallySelected={tabPartiallySelected}
+                                mode={resolvedPaneGroup.mode}
+                                memberCount={resolvedPaneGroup.panes.length}
+                                tabKey={resolvedPaneGroup.tabKey}
+                                onSetTabMode={onSetTabMode}
+                                onNewTopicInGroup={onNewTopicInGroup
+                                  ? () => onNewTopicInGroup(resolvedPaneGroup.tabKey)
+                                  : undefined}
                                 onToggle={() => togglePaneGroup(s.key)}
                                 onToggleSelection={(shiftKey) => toggleDeleteSelection(
                                   tabDeleteKeys,
@@ -1071,13 +1095,19 @@ export const ChatList = memo(function ChatList({
                                   {isArchived ? t("chat.unarchive") : t("chat.archive")}
                                 </DropdownMenuItem>
                               ) : null}
-                              {paneGroup && onCreateTab ? (
-                                <DropdownMenuItem onSelect={() => onCreateTab(s.key)}>
-                                  <PanelsTopLeft className="h-4 w-4 shrink-0" aria-hidden />
-                                  {t("workbench.createGroup")}
-                                </DropdownMenuItem>
-                              ) : null}
-                              {paneGroup && onAttachPane ? (
+                               {paneGroup && onCreateTab ? (
+                                 <DropdownMenuItem onSelect={() => onCreateTab(s.key)}>
+                                   <PanelsTopLeft className="h-4 w-4 shrink-0" aria-hidden />
+                                   {t("workbench.createGroup")}
+                                 </DropdownMenuItem>
+                               ) : null}
+                               {onCreateFolderGroup ? (
+                                 <DropdownMenuItem onSelect={() => onCreateFolderGroup(s.key)}>
+                                   <Folder className="h-4 w-4 shrink-0" aria-hidden />
+                                   {t("workbench.topicGroup.create")}
+                                 </DropdownMenuItem>
+                               ) : null}
+                               {paneGroup && onAttachPane ? (
                                 <MoveToGroupSubmenu
                                   targets={paneGroupTargets.filter((target) => (
                                     target.key !== paneGroup.tabKey
@@ -1209,6 +1239,11 @@ function WorkbenchTabHeader({
   deleteSelectionMode,
   selected,
   partiallySelected,
+  mode,
+  memberCount,
+  tabKey,
+  onSetTabMode,
+  onNewTopicInGroup,
   onToggle,
   onToggleSelection,
   onRequestRename,
@@ -1225,6 +1260,13 @@ function WorkbenchTabHeader({
   deleteSelectionMode: boolean;
   selected: boolean;
   partiallySelected: boolean;
+  mode?: "side-by-side" | "folder";
+  memberCount?: number;
+  tabKey?: string;
+  onSetTabMode?: (tabKey: string, mode: "side-by-side" | "folder") => void;
+  // Offered on the group (folder) menu on every viewport (incl. mobile): create
+  // a new topic and attach it to this folder.
+  onNewTopicInGroup?: () => void;
   onToggle: () => void;
   onToggleSelection: (shiftKey: boolean) => void;
   onRequestRename?: () => void;
@@ -1232,9 +1274,14 @@ function WorkbenchTabHeader({
   onRequestDelete: () => void;
   actionMenuPortalContainer?: HTMLElement | null;
 }) {
+  const isFolder = mode === "folder";
+  const toSideBySideOverflow = Math.max(0, (memberCount ?? 0) - MAX_WORKBENCH_PANES);
+  const toSideBySideBlocked = isFolder && toSideBySideOverflow > 0;
   const { t } = useTranslation();
   const disclosureLabel = t(
-    collapsed ? "workbench.expandTabGroup" : "workbench.collapseTabGroup",
+    isFolder
+      ? (collapsed ? "workbench.topicGroup.expand" : "workbench.topicGroup.collapse")
+      : (collapsed ? "workbench.expandTabGroup" : "workbench.collapseTabGroup"),
     { title },
   );
 
@@ -1294,9 +1341,41 @@ function WorkbenchTabHeader({
         >
           {deleteSelectionMode ? (
             <SelectionIndicator checked={selected} partial={partiallySelected} />
+          ) : isFolder ? (
+            <FolderOpen
+              aria-hidden
+              className="h-3.5 w-3.5 shrink-0 text-sidebar-muted-foreground"
+            />
           ) : null}
-          <span className="min-w-0 flex-1 truncate">{title}</span>
-        </button>
+           <span className="min-w-0 flex-1 truncate">{title}</span>
+           {!isFolder && (memberCount ?? 0) >= MAX_WORKBENCH_PANES ? (
+             <HoverHint
+               side="top"
+               align="end"
+               content={t("workbench.moveTo.fullTarget", {
+                 count: MAX_WORKBENCH_PANES,
+                 defaultValue: "Full — side-by-side groups hold at most {{count}} panes. Convert to a topic folder to add more.",
+               })}
+             >
+               <Lock
+                 role="img"
+                 aria-label={t("workbench.moveTo.fullTarget", {
+                   count: MAX_WORKBENCH_PANES,
+                   defaultValue: "Full — side-by-side groups hold at most {{count}} panes. Convert to a topic folder to add more.",
+                 })}
+                 className="h-3.5 w-3.5 shrink-0 text-sidebar-muted-foreground"
+               />
+             </HoverHint>
+           ) : null}
+           {isFolder ? (
+             <span
+               aria-hidden
+               className="shrink-0 text-[11px] tabular-nums text-sidebar-muted-foreground"
+             >
+               {t("workbench.topicGroup.memberCount", { count: memberCount ?? 0 })}
+             </span>
+           ) : null}
+         </button>
       </HoverHint>
       {!deleteSelectionMode ? (
         <>
@@ -1319,13 +1398,60 @@ function WorkbenchTabHeader({
             <SidebarActionMenuContent
               portalContainer={actionMenuPortalContainer}
             >
-              {onRequestRename ? (
-                <DropdownMenuItem onSelect={onRequestRename}>
-                  <Pencil className="h-4 w-4 shrink-0" />
-                  {t("chat.rename")}
-                </DropdownMenuItem>
-              ) : null}
-              {onDissolve ? (
+               {onRequestRename ? (
+                 <DropdownMenuItem onSelect={onRequestRename}>
+                   <Pencil className="h-4 w-4 shrink-0" />
+                   {t("chat.rename")}
+                 </DropdownMenuItem>
+               ) : null}
+               {onSetTabMode && tabKey ? (
+                 <DropdownMenuSub>
+                   <DropdownMenuSubTrigger>
+                     {isFolder
+                       ? <Folder className="h-4 w-4 shrink-0" />
+                       : <PanelsTopLeft className="h-4 w-4 shrink-0" />}
+                     {t("workbench.topicGroup.groupMode")}
+                   </DropdownMenuSubTrigger>
+                   <DropdownMenuSubContent>
+                     <DropdownMenuRadioGroup
+                       value={isFolder ? "folder" : "side-by-side"}
+                       onValueChange={(value) => {
+                         if (value === (isFolder ? "folder" : "side-by-side")) return;
+                         onSetTabMode(tabKey, value as "side-by-side" | "folder");
+                       }}
+                     >
+                       <DropdownMenuRadioItem
+                         value="side-by-side"
+                         disabled={toSideBySideBlocked}
+                         title={toSideBySideBlocked
+                           ? t("workbench.topicGroup.moveOutToConvert", {
+                               count: toSideBySideOverflow,
+                             })
+                           : undefined}
+                       >
+                         {t("workbench.topicGroup.sideBySide")}
+                         {toSideBySideBlocked ? (
+                           <span className="ml-1 text-sidebar-muted-foreground">
+                             ({t("workbench.topicGroup.moveOutToConvert", { count: toSideBySideOverflow })})
+                           </span>
+                         ) : null}
+                       </DropdownMenuRadioItem>
+                        <DropdownMenuRadioItem value="folder">
+                          {t("workbench.topicGroup.topicFolder")}
+                        </DropdownMenuRadioItem>
+                      </DropdownMenuRadioGroup>
+                    </DropdownMenuSubContent>
+                  </DropdownMenuSub>
+                ) : null}
+                {isFolder && onNewTopicInGroup ? (
+                  <DropdownMenuItem onSelect={onNewTopicInGroup}>
+                    <Plus className="h-4 w-4 shrink-0" />
+                    {t("workbench.topicGroup.newTopic", {
+                      defaultValue: "New topic in group",
+                    })}
+                  </DropdownMenuItem>
+                ) : null}
+                {onDissolve ? (
                 <DropdownMenuItem onSelect={onDissolve}>
                   <Ungroup className="h-4 w-4 shrink-0" />
                   {t("workbench.dissolveTab")}
@@ -1632,18 +1758,43 @@ function MoveToGroupSubmenu({
         {t("workbench.moveTo")}
       </DropdownMenuSubTrigger>
       <DropdownMenuSubContent onEscapeKeyDown={onEscapeKeyDown}>
-        {targets.map((target) => (
-          <DropdownMenuItem
-            key={target.key}
-            disabled={target.atCapacity}
-            onSelect={() => onMove(target.key)}
-          >
-            <span className="min-w-0 max-w-56 flex-1 truncate">{target.title}</span>
-            <span className="shrink-0 tabular-nums text-sidebar-muted-foreground">
-              {target.paneCount}/{MAX_WORKBENCH_PANES}
-            </span>
-          </DropdownMenuItem>
-        ))}
+          {targets.map((target) => (
+            <DropdownMenuItem
+              key={target.key}
+              disabled={target.atCapacity}
+              title={target.atCapacity
+                ? t("workbench.moveTo.fullTarget", {
+                    count: MAX_WORKBENCH_PANES,
+                    defaultValue: "Full — side-by-side groups hold at most {{count}} panes. Convert to a topic folder to add more.",
+                  })
+                : undefined}
+              aria-disabled={target.atCapacity || undefined}
+              onSelect={() => onMove(target.key)}
+            >
+              {target.atCapacity ? (
+                <Lock className="h-4 w-4 shrink-0 text-sidebar-muted-foreground" aria-hidden />
+              ) : target.isFolder ? (
+                <Folder className="h-4 w-4 shrink-0 text-sidebar-muted-foreground" aria-hidden />
+              ) : null}
+              <span className="min-w-0 max-w-56 flex-1 truncate">{target.title}</span>
+              {target.atCapacity ? (
+                <span className="shrink-0 text-[11px] font-medium text-sidebar-muted-foreground">
+                  {t("workbench.moveTo.fullLabel", {
+                    count: MAX_WORKBENCH_PANES,
+                    defaultValue: "Full ({{count}}/{{count}})",
+                  })}
+                </span>
+              ) : target.isFolder ? (
+                <span className="shrink-0 tabular-nums text-sidebar-muted-foreground">
+                  {t("workbench.topicGroup.memberCount", { count: target.paneCount })}
+                </span>
+              ) : (
+                <span className="shrink-0 tabular-nums text-sidebar-muted-foreground">
+                  {target.paneCount}/{MAX_WORKBENCH_PANES}
+                </span>
+              )}
+            </DropdownMenuItem>
+          ))}
       </DropdownMenuSubContent>
     </DropdownMenuSub>
   );

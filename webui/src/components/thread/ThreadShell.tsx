@@ -1256,6 +1256,7 @@ export function ThreadShell({
           draftKey={draftKey}
           draftStore={draftStore}
           persistDraft={persistDraft}
+          active={composerActive}
           onSend={handleThreadSend}
           imageInputBlocked={imageInputBlocked}
           onInspectImagePreset={inspectImagePreset}

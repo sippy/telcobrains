@@ -4439,4 +4439,63 @@ describe("session composer drafts", () => {
       media: expect.objectContaining({ name: "draft.png" }),
     })], { quotedContext: "quoted answer" });
   });
+
+  // --- Focus-transition regressions ---
+  const focusProps = {
+    onSend: vi.fn(),
+    modelLabel: "kimi",
+    modelPreset: "kimi",
+    modelProvider: "moonshot",
+    modelPresets: MODEL_PRESETS,
+    onModelPresetChange: vi.fn(),
+    placeholder: "Type your message...",
+    variant: "thread" as const,
+  };
+
+  it("auto-focuses on mount when active and enabled", async () => {
+    render(<ThreadComposer {...focusProps} active />);
+    await waitFor(() => expect(screen.getByRole("textbox")).toHaveFocus());
+  });
+
+  it("does not auto-focus on mount when inactive", async () => {
+    render(<ThreadComposer {...focusProps} active={false} />);
+    await act(async () => { await new Promise((r) => requestAnimationFrame(r)); });
+    expect(screen.getByRole("textbox")).not.toHaveFocus();
+  });
+
+  it("does not steal focus on an inactive->active pane switch", async () => {
+    const { rerender } = render(<ThreadComposer {...focusProps} active={false} />);
+    // Activate the composer after mount (pane switch). The textarea must NOT be
+    // focused (no focus steal from the user's current input in another pane).
+    rerender(<ThreadComposer {...focusProps} active />);
+    await act(async () => { await new Promise((r) => requestAnimationFrame(r)); });
+    expect(screen.getByRole("textbox")).not.toHaveFocus();
+  });
+
+  it("re-focuses on a disabled->enabled transition (pane unchanged)", async () => {
+    // Mount active but disabled: the textarea is not focused (composer disabled).
+    const { rerender } = render(<ThreadComposer {...focusProps} active disabled />);
+    await act(async () => { await new Promise((r) => requestAnimationFrame(r)); });
+    expect(screen.getByRole("textbox")).not.toHaveFocus();
+
+    // Enable the composer (disabled -> enabled, pane unchanged). The textarea
+    // must be focused (legitimate refocus after a send completes or is refused).
+    rerender(<ThreadComposer {...focusProps} active />);
+    await waitFor(() => expect(screen.getByRole("textbox")).toHaveFocus());
+  });
+
+  it("re-focuses on focusRequest (failed/refused send refocus)", async () => {
+    // Mount active with focusRequest=0: focused on mount by the autofocus effect.
+    const { rerender } = render(<ThreadComposer {...focusProps} active focusRequest={0} />);
+    await waitFor(() => expect(screen.getByRole("textbox")).toHaveFocus());
+
+    // Blur the textarea (user's focus moved elsewhere, e.g. a failed send).
+    act(() => screen.getByRole("textbox").blur());
+    expect(screen.getByRole("textbox")).not.toHaveFocus();
+
+    // Increment focusRequest (a failed/refused send requests refocus). The
+    // textarea must be focused by the focusRequest effect.
+    rerender(<ThreadComposer {...focusProps} active focusRequest={1} />);
+    await waitFor(() => expect(screen.getByRole("textbox")).toHaveFocus());
+  });
 });

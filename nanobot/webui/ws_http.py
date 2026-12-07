@@ -107,6 +107,7 @@ from nanobot.webui.session_list_index import (
 from nanobot.webui.settings_contracts import MutationParams
 from nanobot.webui.settings_contracts import query_first as _mutation_text
 from nanobot.webui.sidebar_state import (
+    StaleWorkbenchError,
     WebUISidebarState,
     ensure_webui_archives_imported,
 )
@@ -1579,8 +1580,21 @@ class GatewayHTTPHandler:
             return MutationResult.failure(400, "missing state")
         if not isinstance(state_value, dict):
             return MutationResult.failure(400, "state must be an object")
+        raw_revision = payload.get("base_workbench_revision")
+        base_workbench_revision = (
+            raw_revision
+            if isinstance(raw_revision, int)
+            and not isinstance(raw_revision, bool)
+            and raw_revision >= 0
+            else None
+        )
         try:
-            state = await self.sidebar_state.write(cast(dict[str, Any], state_value))
+            state = await self.sidebar_state.write(
+                cast(dict[str, Any], state_value),
+                base_workbench_revision=base_workbench_revision,
+            )
+        except StaleWorkbenchError as e:
+            return MutationResult.failure(409, str(e))
         except ValueError as e:
             return MutationResult.failure(400, str(e))
         except OSError:

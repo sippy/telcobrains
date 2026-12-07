@@ -2579,6 +2579,23 @@
       "grid": "그리드",
       "bsp": "BSP",
       "main-stack": "주 창과 보조 창"
+    },
+    "topicGroup": {
+      "aria": "토픽 그룹: {{title}}",
+      "collapse": "토픽 그룹 {{title}} 접기",
+      "expand": "토픽 그룹 {{title}} 펼치기",
+      "memberCount_one": "토픽 {{count}}개",
+      "memberCount_other": "토픽 {{count}}개",
+      "create": "토픽 그룹 만들기",
+      "newTopic": "그룹에 새 토픽",
+      "groupMode": "그룹 모드",
+      "sideBySide": "나란히",
+      "topicFolder": "토픽 폴더",
+      "moveOutToConvert_one": "나란히 보기로 전환하려면 토픽 {{count}}개를 이동하세요 (최대 4개).",
+      "moveOutToConvert_other": "나란히 보기로 전환하려면 토픽 {{count}}개를 이동하세요 (최대 4개).",
+      "removeFromGroup": "그룹에서 제거",
+      "ungroup": "토픽 그룹 삭제",
+      "changeFailed": "변경 사항을 적용할 수 없습니다"
     }
   },
   "toast": {

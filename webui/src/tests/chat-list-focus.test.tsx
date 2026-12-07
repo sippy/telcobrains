@@ -154,4 +154,46 @@ describe("sidebar action focus", () => {
     await user.keyboard("{Escape}");
     expect(screen.getByRole("button", { name: "Topic actions for Review" })).toBeInTheDocument();
   });
+
+  it("converts a topic folder to side-by-side using only the keyboard (Group mode submenu)", async () => {
+    const onSetTabMode = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <ChatList
+        sessions={[
+          { key: "websocket:f1", chatId: "f1", channel: "websocket", title: "Alpha", preview: "", createdAt: null, updatedAt: null },
+          { key: "websocket:f2", chatId: "f2", channel: "websocket", title: "Beta", preview: "", createdAt: null, updatedAt: null },
+        ]}
+        activeKey="websocket:f1"
+        paneGroups={{
+          "websocket:f1": {
+            tabKey: "tab:folder", title: "Alpha", mode: "folder", activePaneKey: "websocket:f1", visible: true,
+            panes: [
+              { key: "websocket:f1", chatId: "f1", title: "Alpha" },
+              { key: "websocket:f2", chatId: "f2", title: "Beta" },
+            ],
+          },
+        }}
+        onSelect={vi.fn()}
+        onRequestDelete={vi.fn()}
+        onTogglePin={vi.fn()}
+        onToggleArchive={vi.fn()}
+        onRequestRename={vi.fn().mockResolvedValue(undefined)}
+        onSetTabMode={onSetTabMode}
+      />,
+    );
+    // Open the group's action menu with the keyboard and navigate the "Group mode"
+    // submenu entirely by keyboard (no mouse), then select the Side-by-side radio.
+    const trigger = screen.getByRole("button", { name: "Topic actions for Alpha" });
+    trigger.focus();
+    await user.keyboard("{Enter}");
+    const groupMode = await screen.findByRole("menuitem", { name: "Group mode" });
+    act(() => groupMode.focus());
+    await user.keyboard("{ArrowRight}");
+    const sideBySide = await screen.findByRole("menuitemradio", { name: /Side-by-side/ });
+    act(() => sideBySide.focus());
+    await user.keyboard("{Enter}");
+    // The keyboard conversion commits the mode change (an actual invocation).
+    expect(onSetTabMode).toHaveBeenCalledWith("tab:folder", "side-by-side");
+  });
 });
