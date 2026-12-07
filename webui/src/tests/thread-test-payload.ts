@@ -127,6 +127,7 @@ function messageEvents(message: UIMessage): ThreadProjectionEvent[] {
     ...base,
     text: message.content,
     ...(media?.length ? { media_urls: media } : {}),
+    ...(message.responseSources !== undefined ? { response_sources: message.responseSources } : {}),
     ...(message.latencyMs !== undefined ? { latency_ms: message.latencyMs } : {}),
   });
   const completion = completionEvent(message);

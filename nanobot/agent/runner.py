@@ -24,6 +24,7 @@ from nanobot.agent.context_governance import (
 from nanobot.agent.execution_policy import ExecutionControlError
 from nanobot.agent.hook import AgentHook, AgentHookContext, AgentRunHookContext
 from nanobot.agent.tools.context import tool_log_content_allowed
+from nanobot.agent.tools.dispatch import ToolDispatch
 from nanobot.agent.tools.execution import ToolCallResult, execute_tool_calls
 from nanobot.agent.tools.registry import ToolRegistry
 from nanobot.events import NO_EVENTS, EventSink, ModelRequestEvent, ResponseInputsEvent
@@ -43,7 +44,10 @@ from nanobot.providers.base import (
     sanitize_provider_error_detail,
 )
 from nanobot.providers.compaction import ProviderStateCommitError
-from nanobot.providers.conversation_state import ProviderConversationStateController
+from nanobot.providers.conversation_state import (
+    MODEL_ERROR_PLACEHOLDER,
+    ProviderConversationStateController,
+)
 from nanobot.session.history_visibility import HIDDEN_HISTORY_META, is_hidden_history_message
 from nanobot.session.summary import CompactorInputBudget, SessionSummaryCheckpoint
 from nanobot.utils.cancellation import shield_and_drain
@@ -97,7 +101,6 @@ _ARREARAGE_ERROR_MESSAGE = (
     "The AI provider rejected the request because the API key is out of quota or the "
     "account is in arrears. Please top up / check the billing status of your API key and try again."
 )
-_PERSISTED_MODEL_ERROR_PLACEHOLDER = "[Assistant reply unavailable due to model error.]"
 _MAX_EMPTY_RETRIES = 2
 _MAX_LENGTH_RECOVERIES = 3
 _PromptArgs = ParamSpec("_PromptArgs")
@@ -140,6 +143,7 @@ class AgentRunSpec:
     continuation_callback: ContinuationCallback | None = None
     finalize_on_max_iterations: bool = True
     provider_state: ProviderConversationState | None = None
+    claude_recovery_continuation: bool = False
     llm_usage_source: LLMUsageSource | None = None
     events: EventSink = NO_EVENTS
     # Actual input capacity of the history consolidator; enables oldest-prefix
@@ -168,6 +172,9 @@ class AgentRunResult:
     stop_reason: str = "completed"
     error: str | None = None
     failure_error_kind: str | None = None
+    # The provider fail-closed refused the recorded provider state itself, so
+    # an ordinary (non-recovery) turn may drop it from the session.
+    provider_state_discarded: bool = False
     # Clean limit-reset details for a usage-limit failure (display-ready values).
     failure_reset_time: str | None = None
     failure_reset_timezone: str | None = None
@@ -431,6 +438,7 @@ class AgentRunner:
         round_usages: list[LLMUsage] = []
         error: str | None = None
         failure_error_kind: str | None = None
+        provider_state_discarded = False
         failure_reset_time: str | None = None
         failure_reset_timezone: str | None = None
         failure_code: str | None = None
@@ -534,6 +542,18 @@ class AgentRunner:
                 messages=messages,
                 session_key=spec.session_key,
             )
+            # The active turn's dispatch boundary: model-initiated calls in this
+            # iteration and hosted calls the provider turn makes through it (the
+            # Claude CLI tool bridge) share this registry, hook chain, and the
+            # run's per-turn policy accounting.
+            tool_dispatch = ToolDispatch(
+                tools=spec.tools,
+                hook=hook,
+                context=context,
+                concurrent=spec.concurrent_tools,
+                external_lookup_counts=external_lookup_counts,
+                workspace_violation_counts=workspace_violation_counts,
+            )
             await hook.before_iteration(context)
             request_message_count = len(messages)
             request_messages = await self.prepare_prompt(
@@ -547,6 +567,7 @@ class AgentRunner:
                 context,
                 request_state=request_state,
                 transcript=messages,
+                dispatch=tool_dispatch,
             )
             assert request_state.messages is not None
             messages_for_model = request_state.messages
@@ -676,6 +697,11 @@ class AgentRunner:
                     model_messages=messages_for_model,
                     compacted_tool_results=request_state.compacted_tool_results,
                     on_settled=settle_tool_results,
+                    dispatch=replace(
+                        tool_dispatch,
+                        model_messages=messages_for_model,
+                        compacted_tool_results=request_state.compacted_tool_results,
+                    ),
                 )
                 empty_content_retries = 0
                 length_recovery_parts.clear()
@@ -880,6 +906,7 @@ class AgentRunner:
                     length_recovery_parts.clear()
                     continue
                 failure_error_kind = LLMProvider.public_error_kind(response)
+                provider_state_discarded = response.provider_state_discarded
                 if failure_error_kind == "usage_limit":
                     failure_reset_time = response.error_reset_time
                     failure_reset_timezone = response.error_reset_timezone
@@ -975,6 +1002,7 @@ class AgentRunner:
             failure_reset_timezone=failure_reset_timezone,
             failure_code=failure_code,
             failure_detail=failure_detail,
+            provider_state_discarded=provider_state_discarded,
             tool_events=tool_events,
             had_injections=had_injections,
             pending_stream_content=pending_stream_content,
@@ -991,6 +1019,7 @@ class AgentRunner:
         tools: list[dict[str, Any]] | None,
         request_state: ModelRequestState,
         transcript: list[dict[str, Any]] | None,
+        dispatch: ToolDispatch | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         messages, provider_context = await self.context_governor.prepare_request(
             request_state,
@@ -1011,6 +1040,10 @@ class AgentRunner:
                 provider_context or ProviderCallContext(),
                 response_preset=spec.runtime.model_preset or "",
                 model_options=spec.runtime.model_options,
+                workspace=str(spec.workspace) if spec.workspace is not None else None,
+                tool_registry=spec.tools,
+                tool_dispatch=dispatch,
+                claude_recovery_continuation=spec.claude_recovery_continuation,
             ),
         }
 
@@ -1083,14 +1116,21 @@ class AgentRunner:
         request_state: ModelRequestState,
         malformed_retry: bool = False,
         transcript: list[dict[str, Any]] | None,
+        dispatch: ToolDispatch | None = None,
     ) -> tuple[LLMResponse, LLMUsage]:
         _raise_if_cancelling()
+        # Tool-free providers (e.g. the explicit Claude CLI route) never receive
+        # tool definitions: the model cannot call tools the provider would refuse.
+        tool_definitions = (
+            spec.tools.get_definitions() if spec.runtime.provider.supports_tool_calls else None
+        )
         messages, kwargs = await self._prepare_model_request(
             spec,
             messages,
-            tools=spec.tools.get_definitions(),
+            tools=tool_definitions,
             request_state=request_state,
             transcript=transcript,
+            dispatch=dispatch,
         )
         _raise_if_cancelling()
         wants_streaming = hook.wants_streaming()
@@ -1265,6 +1305,7 @@ class AgentRunner:
                 request_state=request_state,
                 malformed_retry=True,
                 transcript=None,
+                dispatch=dispatch,
             )
             return retry_response, round_usage + retry_usage
         if (
@@ -1614,4 +1655,4 @@ class AgentRunner:
     def _append_model_error_placeholder(messages: list[dict[str, Any]]) -> None:
         if messages and messages[-1].get("role") == "assistant" and not messages[-1].get("tool_calls"):
             return
-        messages.append(build_assistant_message(_PERSISTED_MODEL_ERROR_PLACEHOLDER))
+        messages.append(build_assistant_message(MODEL_ERROR_PLACEHOLDER))

@@ -28,6 +28,10 @@ from nanobot.agent.tools.web_config import (
     WebSearchConfig as WebSearchConfig,
 )
 from nanobot.agent.tools.web_config import WebToolsConfig
+from nanobot.config.claude_cli_tools import (
+    CLAUDE_CLI_RETIRED_TOOL_NAMES,
+    CLAUDE_CLI_TOOL_ALLOWLIST,
+)
 from nanobot.config.home import get_default_workspace
 from nanobot.config.network import NetworkConfig, migrate_legacy_proxy_config
 from nanobot.config.timezone import detect_system_timezone
@@ -389,6 +393,77 @@ class BedrockProviderConfig(ProviderConfig):
     profile: str | None = None  # Optional AWS shared config profile
 
 
+class ClaudeCLIProviderConfig(ProviderConfig):
+    """Local Claude Code CLI route configuration.
+
+    The installed ``claude`` CLI owns its existing local login; no API key is used,
+    read, copied, or stored by this route. ``api_key``/``api_base`` are accepted for
+    schema compatibility but ignored.
+
+    Tools are disabled by default. Two explicit opt-in modes exist, and they
+    are mutually exclusive:
+
+    - ``tools`` (narrow): an exact allowlist of zero tools, or the
+      workspace-only ``read_file``. Any other name is a configuration error;
+      a same-named custom tool is refused at turn start. Legacy configs that
+      still list the retired ``current_time`` are normalized to the list
+      without it (the retired name is dropped, nothing is substituted, and no
+      permission is broadened).
+    - ``managed_tools`` (managed): the active turn's own policy-filtered tool
+      surface — the same registry the agent runner serves to other models,
+      exposed in full. The registry is the single source of truth: no second
+      tool list, no built-in-name allowlist. Only a registered tool that
+      cannot be represented over the turn's MCP endpoint (an invalid MCP tool
+      name, or a parameter schema that is not a JSON schema object) is
+      excluded fail-closed and reported with the exact reason.
+
+    An opted-in turn serves the tools through a per-turn,
+    localhost-authenticated MCP endpoint, dispatching every call through the
+    turn's own tool dispatch boundary, so each tool's own policies apply. See
+    ``docs/claude-cli.md``.
+    """
+
+    command: str = "claude"  # "claude" or a full path if the service PATH omits it
+    # Response-idle bound for one completion: max seconds the CLI may stay
+    # without valid protocol output while nanobot waits on it (a valid record
+    # starts a fresh window; bridged tool calls are nanobot activity that
+    # disarms the window, under tool_timeout_s).
+    timeout_s: float = Field(default=120.0, gt=0)
+    max_output_bytes: int = Field(default=8 * 1024 * 1024, ge=1024)  # Stream size bound
+    tools: list[str] = Field(default_factory=list)  # Narrow opt-in; empty = tool-free
+    managed_tools: bool = Field(default=False)  # Managed opt-in; derives the surface from the turn
+    tool_timeout_s: float = Field(default=60.0, gt=0)  # Wall-clock bound for one tool call
+    max_tool_result_bytes: int = Field(default=64 * 1024, ge=256)  # Tool result size bound
+
+    @field_validator("tools")
+    @classmethod
+    def _validate_tool_names(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for name in value:
+            if not name.strip():
+                raise ValueError("tools entries must be non-empty tool names")
+            if name in CLAUDE_CLI_RETIRED_TOOL_NAMES:
+                # Legacy configs may still list the retired bridge-owned
+                # clock: normalize the retired name away. Nothing replaces it
+                # and no permission is broadened by the normalization.
+                continue
+            if name not in CLAUDE_CLI_TOOL_ALLOWLIST:
+                raise ValueError(
+                    f"tools: '{name}' is not allowed; the opt-in tool is "
+                    "'read_file' (workspace-only)"
+                )
+            normalized.append(name)
+        return normalized
+
+    @model_validator(mode="after")
+    def _validate_single_opt_in_mode(self) -> ClaudeCLIProviderConfig:
+        if self.managed_tools and self.tools:
+            raise ValueError(
+                "managed_tools and tools are mutually exclusive; pick one opt-in mode"
+            )
+        return self
+
+
 class ProvidersConfig(Base):
     """Configuration for LLM providers.
 
@@ -401,6 +476,7 @@ class ProvidersConfig(Base):
     custom: ProviderConfig = Field(default_factory=ProviderConfig)  # Any OpenAI-compatible endpoint
     azure_openai: ProviderConfig = Field(default_factory=ProviderConfig)  # Azure OpenAI (model = deployment name)
     bedrock: BedrockProviderConfig = Field(default_factory=BedrockProviderConfig)
+    claude_cli: ClaudeCLIProviderConfig = Field(default_factory=ClaudeCLIProviderConfig)
     anthropic: ProviderConfig = Field(default_factory=ProviderConfig)
     openai: ProviderConfig = Field(default_factory=ProviderConfig)
     openrouter: ProviderConfig = Field(default_factory=ProviderConfig)

@@ -815,9 +815,24 @@ export interface SettingsPayload {
     label: string;
     is_custom?: boolean;
     configured: boolean;
-    auth_type?: "api_key" | "oauth";
+    /**
+     * "cli" marks a local CLI route (Claude Code): readiness is the installed
+     * executable, the CLI owns its local login, and no key/base is ever asked.
+     */
+    auth_type?: "api_key" | "oauth" | "cli";
     api_key_required?: boolean;
     api_key_hint?: string | null;
+    /** Configured local CLI command, for cli-authenticated providers. */
+    cli_command?: string | null;
+    /**
+     * Opted-in narrow tools for cli-authenticated providers. The allowlist is
+     * config-file-managed (read_file / current_time); the WebUI never writes it.
+     */
+    cli_tools?: string[] | null;
+    /** Managed-mode opt-in for cli-authenticated providers. */
+    cli_managed_tools?: boolean;
+    /** Effective tool mode for cli-authenticated providers. */
+    cli_tools_mode?: "off" | "narrow" | "managed";
     api_base?: string | null;
     default_api_base?: string | null;
     model_selectable?: boolean;
@@ -1471,6 +1486,8 @@ export interface ProviderSettingsUpdate {
   thinkingStyle?: string;
   region?: string;
   profile?: string;
+  /** Managed-tool opt-in for the local CLI (Claude CLI) provider. */
+  managedTools?: boolean;
 }
 
 export interface ProviderCreationUpdate {
@@ -1710,6 +1727,10 @@ export type InboundEvent =
       failure_kind?: string;
       failure_error_kind?: string;
       failure_attempts?: number;
+      /** Clean limit-reset clock time for a usage-limit failure (e.g. "1pm"). */
+      failure_reset_time?: string;
+      /** IANA time zone for a usage-limit failure (e.g. "America/Vancouver"). */
+      failure_reset_timezone?: string;
       failure_message?: string;
       /** Exact provider policy-rejection code (e.g. "cyber_policy"), sanitized token. */
       failure_code?: string;

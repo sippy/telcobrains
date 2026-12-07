@@ -106,6 +106,11 @@ function latestComposerContextUsage(messages: ComposerUsageSnapshot[]): Composer
       || !Number.isFinite(contextTokens)
       || contextTokens < 0
     ) {
+      // A completed Claude CLI turn carries a usage report but publishes an
+      // unknown context when its latest model call had no usable count: stop
+      // with no sample instead of showing a stale earlier turn's context.
+      // Other providers keep the older fallback to their last measured sample.
+      if (message.usage !== undefined && message.claudeCli) return null;
       continue;
     }
     return {

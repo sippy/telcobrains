@@ -15,6 +15,7 @@ export type ProviderForm = {
   thinkingStyle: string;
   region: string;
   profile: string;
+  managedTools: boolean;
 };
 export type CustomProviderDraft = ProviderForm & { name: string };
 export const CUSTOM_PROVIDER_CREATION_KEY = "__custom_provider__";
@@ -50,6 +51,7 @@ export function providerFormFromRow(
     thinkingStyle: provider.thinking_style ?? "",
     region: provider.region ?? "",
     profile: provider.profile ?? "",
+    managedTools: provider.cli_managed_tools ?? false,
   };
 }
 
@@ -67,6 +69,7 @@ export function emptyCustomProviderDraft(): CustomProviderDraft {
     thinkingStyle: "",
     region: "",
     profile: "",
+    managedTools: false,
   };
 }
 

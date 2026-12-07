@@ -1265,6 +1265,83 @@ describe("ThreadShell", () => {
     await waitFor(() => expect(screen.queryByTestId("composer-context-usage")).not.toBeInTheDocument());
   });
 
+  const unknownContextHistory = (responseSources?: UIMessage["responseSources"]) => httpJson({
+    schemaVersion: 3,
+    messages: [
+      {
+        id: "assistant-1", role: "assistant", content: "First response", turnId: "turn-1", createdAt: 1_000,
+        usage: { prompt_tokens: 65_536, completion_tokens: 280, context_tokens: 65_536, request_count: 2 },
+        contextWindowTokens: 65_536,
+        roundUsages: [{ prompt_tokens: 8_000, completion_tokens: 120 }],
+      },
+      {
+        id: "assistant-2", role: "assistant", content: "Second response", turnId: "turn-2", createdAt: 2_000,
+        usage: { prompt_tokens: 200_305, completion_tokens: 22, request_count: 1 },
+        contextWindowTokens: 65_536,
+        roundUsages: [{ prompt_tokens: 10_000, completion_tokens: 160 }],
+        ...(responseSources ? { responseSources } : {}),
+      },
+    ] satisfies UIMessage[],
+  });
+
+  it("shows no context sample after a Claude CLI completion that published an unknown context", async () => {
+    const client = makeClient();
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      if (String(input).includes("websocket%3Aclaude-unknown/webui-thread")) {
+        return Promise.resolve(unknownContextHistory([
+          { provider: "claude_cli", model: "claude_cli/claude-sonnet-4-5-20250929", preset: "claude-cli" },
+        ]));
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    }));
+
+    render(wrap(
+      client,
+      <ThreadShell
+        session={session("claude-unknown")}
+        title="Unknown context"
+        onToggleSidebar={() => {}}
+        settingsSnapshot={modelSettings("claude_cli/claude-sonnet-4-5-20250929", "claude_cli")}
+      />,
+      "claude_cli/claude-sonnet-4-5-20250929",
+    ));
+
+    const trigger = await screen.findByTestId("composer-context-usage");
+    // The unknown completion stops the scan before the earlier turn's 100%
+    // sample: no meter and no percentage in the label.
+    expect(screen.queryByTestId("composer-context-meter")).not.toBeInTheDocument();
+    expect(trigger.getAttribute("aria-label")).not.toContain("100%");
+  });
+
+  it("keeps the earlier context sample for a non-Claude completion without context tokens", async () => {
+    const client = makeClient();
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      if (String(input).includes("websocket%3Aordinary-unknown/webui-thread")) {
+        return Promise.resolve(unknownContextHistory([
+          { provider: "openai", model: "gpt-x", preset: "openai" },
+        ]));
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    }));
+
+    render(wrap(
+      client,
+      <ThreadShell
+        session={session("ordinary-unknown")}
+        title="Ordinary provider"
+        onToggleSidebar={() => {}}
+        settingsSnapshot={modelSettings("openai/gpt-x", "openai")}
+      />,
+      "openai/gpt-x",
+    ));
+
+    const trigger = await screen.findByTestId("composer-context-usage");
+    // The older fallback to the last measured sample is unchanged for other
+    // providers.
+    expect(screen.getByTestId("composer-context-meter")).toBeInTheDocument();
+    expect(trigger.getAttribute("aria-label")).toContain("100%");
+  });
+
   it("closes the context sidebar when starting a new conversation", async () => {
     const client = makeClient();
     const envelope = { chat_id: "live-usage", turn_id: "live-turn" };
@@ -5779,6 +5856,47 @@ describe("ThreadShell", () => {
     fireEvent.click(screen.getByRole("button", { name: "View preset" }));
     expect(inspectPreset).toHaveBeenCalledOnce();
     expect(inspectPreset).toHaveBeenCalledWith("test-vision");
+  });
+
+  it("renders the usage-limit banner with the reset time and zone from the wire event", async () => {
+    const client = makeClient();
+    await act(async () => {
+      await i18n.changeLanguage("en");
+    });
+
+    render(
+      wrap(
+        client,
+        <ThreadShell
+          session={session("chat-usage-limit")}
+          title="Chat usage limit"
+          onToggleSidebar={() => {}}
+        />,
+      ),
+    );
+
+    await act(async () => {});
+    // The exact public turn_end fields the gateway sends for the observed
+    // Claude CLI 2.1.317 subscription usage-limit result.
+    act(() => {
+      client._emitChat("chat-usage-limit", {
+        event: "turn_end",
+        chat_id: "chat-usage-limit",
+        turn_id: "turn-usage-limit",
+        outcome: "failed",
+        failure_kind: "model",
+        failure_error_kind: "usage_limit",
+        failure_reset_time: "1pm",
+        failure_reset_timezone: "America/Vancouver",
+      });
+    });
+
+    const banner = await screen.findByRole("alert");
+    expect(banner).toHaveTextContent("Model provider usage limit reached");
+    expect(banner).toHaveTextContent("It resets at 1pm (America/Vancouver).");
+    // The raw CLI diagnostic is never forwarded to the UI.
+    expect(banner).not.toHaveTextContent("5-hour limit");
+    expect(banner).not.toHaveTextContent("You\u0027ve hit");
   });
 
   it.each([false, true])("keeps one terminal model failure visible until the next user action (recovery: %s)", async (recoverable) => {

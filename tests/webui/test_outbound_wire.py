@@ -59,6 +59,52 @@ def test_encode_recovery_state_omits_absent_optional_fields() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("failure_error_kind", "reset_time", "reset_timezone"),
+    [
+        ("usage_limit", "1pm", "America/Vancouver"),
+        ("usage_limit", "1pm", None),
+        ("usage_limit", None, "America/Vancouver"),
+        ("usage_limit", None, None),
+        ("rate_limit", "1pm", "America/Vancouver"),
+        ("connection", "1pm", "America/Vancouver"),
+        (None, "1pm", "America/Vancouver"),
+    ],
+)
+def test_encode_recovery_state_scopes_reset_details_to_usage_limit(
+    failure_error_kind: str | None, reset_time: str | None, reset_timezone: str | None,
+) -> None:
+    payload = encode_recovery_state(
+        "chat-1",
+        RecoveryStateEvent(
+            status="awaiting_user",
+            recovery_id="recovery-1",
+            reason="model_request_failed",
+            failure_error_kind=failure_error_kind,
+            failure_reset_time=reset_time,
+            failure_reset_timezone=reset_timezone,
+        ),
+    )
+    expected = {
+        "event": "recovery_state",
+        "chat_id": "chat-1",
+        "status": "awaiting_user",
+        "recovery_id": "recovery-1",
+        "attempts": 0,
+        "reason": "model_request_failed",
+    }
+    if failure_error_kind is not None:
+        expected["failure_error_kind"] = failure_error_kind
+    if (
+        failure_error_kind == "usage_limit"
+        and reset_time is not None
+        and reset_timezone is not None
+    ):
+        expected["failure_reset_time"] = reset_time
+        expected["failure_reset_timezone"] = reset_timezone
+    assert payload == expected
+
+
 def test_encode_recovery_state_preserves_false_can_continue() -> None:
     payload = encode_recovery_state(
         "chat-1",
@@ -161,6 +207,43 @@ def test_encode_turn_end_projects_complete_wire_contract() -> None:
         "failure_attempts": 4,
         "failure_message": "Connection refused",
     }
+
+
+def test_encode_turn_end_carries_usage_limit_reset_details() -> None:
+    usage = LLMUsage.reported(input_tokens=10, output_tokens=5).with_timing(
+        generation_ms=100, ttft_ms=20,
+    )
+    payload = encode_turn_end(
+        "chat-1",
+        TurnEndEvent(
+            latency_ms=900,
+            usage=usage,
+            outcome="failed",
+            failure_kind="model",
+            failure_error_kind="usage_limit",
+            failure_reset_time="1pm",
+            failure_reset_timezone="America/Vancouver",
+            failure_message="Model provider request failed.",
+        ),
+        {WEBUI_TURN_METADATA_KEY: "turn-9"},
+    )
+
+    assert payload["failure_error_kind"] == "usage_limit"
+    assert payload["failure_reset_time"] == "1pm"
+    assert payload["failure_reset_timezone"] == "America/Vancouver"
+
+    # Ordinary failures carry no reset details at all.
+    plain = encode_turn_end(
+        "chat-1",
+        TurnEndEvent(
+            outcome="failed",
+            failure_kind="model",
+            failure_error_kind="connection",
+        ),
+        {},
+    )
+    assert "failure_reset_time" not in plain
+    assert "failure_reset_timezone" not in plain
 
 
 @pytest.mark.parametrize("preserved", [False, True])

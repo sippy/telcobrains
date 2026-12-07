@@ -381,6 +381,90 @@ function ProviderRequestOptions({
   );
 }
 
+function ProviderManagedToolsControl({
+  provider,
+  managedTools,
+  saving,
+  onChange,
+}: {
+  provider: SettingsPayload["providers"][number];
+  managedTools: boolean;
+  saving: boolean;
+  onChange: (managedTools: boolean) => void;
+}) {
+  const { t } = useTranslation();
+  const tx = (key: string, fallback: string) => t(key, { defaultValue: fallback });
+  const [confirmEnable, setConfirmEnable] = useState(false);
+  const effectiveMode =
+    provider.cli_tools_mode ??
+    (managedTools ? "managed" : (provider.cli_tools?.length ? "narrow" : "off"));
+  const modeLabel = effectiveMode === "managed"
+    ? tx("settings.providers.cliToolsModeManaged", "Managed")
+    : effectiveMode === "narrow"
+      ? tx("settings.providers.cliToolsModeNarrow", "Narrow")
+      : tx("settings.providers.cliToolsModeOff", "Off");
+  return (
+    <div className="rounded-floating border border-border/45 bg-background/75 px-4 py-3">
+      <div className="flex items-center justify-between gap-4">
+        <div className="min-w-0">
+          <div className="text-[13px] font-semibold text-foreground">
+            <SettingsHint
+              description={tx(
+                "settings.providers.cliManagedToolsHelp",
+                "Off runs the CLI tool-free. Narrow exposes only the read-only tools set in the config file (read_file, current_time); the WebUI cannot add them. Managed derives the tools from the active turn's own Nanobot policy.",
+              )}
+            >
+              {tx("settings.providers.cliManagedTools", "Managed tools")}
+            </SettingsHint>
+          </div>
+          <p className="mt-0.5 text-[12px] leading-5 text-muted-foreground">
+            {tx("settings.providers.cliToolsMode", "Effective mode")}: {modeLabel}
+            {effectiveMode === "narrow" && (provider.cli_tools?.length ?? 0) > 0
+              ? ` (${(provider.cli_tools ?? []).join(", ")})`
+              : ""}
+          </p>
+        </div>
+        <ToggleButton
+          checked={managedTools}
+          disabled={saving}
+          onChange={(enabled) => {
+            if (enabled) setConfirmEnable(true);
+            else onChange(false);
+          }}
+          ariaLabel={tx("settings.providers.cliManagedTools", "Managed tools")}
+          label={managedTools ? tx("settings.values.on", "On") : tx("settings.values.off", "Off")}
+        />
+      </div>
+      <Dialog
+        open={confirmEnable}
+        onOpenChange={(open) => { if (!open) setConfirmEnable(false); }}
+      >
+        <DialogContent className="w-[min(calc(100vw-2rem),28rem)]" aria-describedby={undefined}>
+          <DialogHeader>
+            <DialogTitle>
+              {tx("settings.providers.cliManagedToolsConfirmTitle", "Enable managed tools?")}
+            </DialogTitle>
+            <DialogDescription>
+              {tx(
+                "settings.providers.cliManagedToolsConfirmBody",
+                "Managed mode lets Claude CLI turns use the active turn's own Nanobot tool surface. Where your existing Nanobot policy permits, that can include supported file writes and shell command execution. Native Claude Code tools stay disabled, and every call still runs through the turn's own policies and workspace.",
+              )}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setConfirmEnable(false)}>
+              {t("settings.actions.cancel")}
+            </Button>
+            <Button type="button" onClick={() => { setConfirmEnable(false); onChange(true); }}>
+              {tx("settings.providers.cliManagedToolsEnable", "Enable")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+
 function ProviderAdvancedOptions({
   onConfigureProxy,
   fields,
@@ -603,8 +687,11 @@ export function ProvidersSettings({
     ? settings.providers.find((provider) => provider.name === view.name)
     : null;
   useEffect(() => {
-    if (view.kind === "provider" && view.adding && selectedProvider?.auth_type === "oauth"
+    if (view.kind === "provider" && view.adding
+      && (selectedProvider?.auth_type === "oauth" || selectedProvider?.auth_type === "cli")
       && selectedProvider.configured && !providerSaving && onProviderAdded) {
+      // OAuth and local CLI providers are ready once authenticated on the host;
+      // there is no key or base to collect, so adding completes immediately.
       onProviderAdded(view.name);
       onResetProviderDraft(view.name);
       onClose();
@@ -656,6 +743,10 @@ export function ProvidersSettings({
   const renderProviderForm = (provider: SettingsPayload["providers"][number]) => {
     const form = providerForms[provider.name] ?? providerFormFromRow(provider);
     const saving = providerSaving === provider.name;
+    const isCliProvider = provider.auth_type === "cli";
+    const cliPresets = isCliProvider
+      ? settings.model_presets.filter((preset) => !preset.is_default && preset.provider === provider.name)
+      : [];
     const isOauthProvider = provider.auth_type === "oauth";
     const oauthAuthenticated = provider.configured;
     const supportsOauthAdvancedSettings =
@@ -689,6 +780,8 @@ export function ProvidersSettings({
       && !apiKeyRequired
       && !provider.configured
       && !hasOptionalProviderSetting;
+    const cliToolsDirty = isCliProvider
+      && form.managedTools !== (provider.cli_managed_tools ?? false);
     const supportName = provider.name === "bedrock"
       ? "bedrock"
       : provider.name === "azure_openai"
@@ -712,7 +805,89 @@ export function ProvidersSettings({
             {supportName && capabilityError ? (
               <p className="text-[12px] text-destructive">{capabilityError}</p>
             ) : null}
-            {isOauthProvider ? (
+            {isCliProvider ? (
+              <>
+                <div className="flex flex-col gap-3 rounded-floating border border-border/45 bg-background/75 px-4 py-3">
+                  <div className="min-w-0">
+                    <p className="text-[13px] font-semibold text-foreground">
+                      {provider.configured
+                        ? tx("settings.providers.cliReady", "Ready")
+                        : tx("settings.providers.cliNotFound", "Claude CLI not found")}
+                    </p>
+                    <p className="mt-1 text-[12px] leading-5 text-muted-foreground">
+                      {provider.configured
+                        ? tx(
+                            "settings.providers.cliReadyHelp",
+                            "Claude CLI runs with the existing local Claude Code login on this host (managed with claude auth login). No API key or base URL is used.",
+                          )
+                        : tx(
+                            "settings.providers.cliNotFoundHelp",
+                            "Install Claude Code or set providers.claude_cli.command in the config to the full path of the installed claude executable, then reload Settings.",
+                          )}
+                    </p>
+                  </div>
+                  <div>
+                    <span className="block text-[12px] font-medium text-muted-foreground">
+                      {tx("settings.providers.cliCommand", "Command")}
+                    </span>
+                    <p className="mt-1 font-mono text-[12px] text-foreground">{provider.cli_command ?? "claude"}</p>
+                  </div>
+                </div>
+                <ProviderManagedToolsControl
+                  provider={provider}
+                  managedTools={form.managedTools}
+                  saving={saving}
+                  onChange={(managedTools) => onChangeProviderForm(provider.name, { managedTools })}
+                />
+                <div className="rounded-floating border border-border/45 bg-background/75 px-4 py-3">
+                  <p className="text-[12px] font-medium text-muted-foreground">
+                    {tx("settings.providers.cliPresets", "Model presets")}
+                  </p>
+                  {cliPresets.length > 0 ? (
+                    <ul className="mt-1.5 space-y-1">
+                      {cliPresets.map((preset) => (
+                        <li key={preset.name} className="flex min-w-0 items-baseline gap-3 text-[12px]">
+                          <span className="shrink-0 font-medium text-foreground">{preset.name}</span>
+                          <span className="truncate font-mono text-[12px] text-muted-foreground">{preset.model}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="mt-1 text-[12px] leading-5 text-muted-foreground">
+                      {tx(
+                        "settings.providers.cliPresetsEmpty",
+                        "No presets use this provider yet. Create a preset with a model like claude_cli/haiku.",
+                      )}
+                    </p>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center justify-end gap-2 py-3">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={returnFromEditor}
+                    disabled={saving}
+                    className="rounded-full"
+                  >
+                    {t("settings.actions.cancel")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => saveProvider(provider.name)}
+                    disabled={saving || !cliToolsDirty}
+                    className="rounded-full"
+                  >
+                    {saving ? (
+                      <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden />
+                    ) : null}
+                    {saving
+                      ? t("settings.actions.saving")
+                      : tx("settings.providers.saveProvider", "Save provider")}
+                  </Button>
+                </div>
+              </>
+            ) : isOauthProvider ? (
               <>
                 <div className="flex flex-col gap-3 rounded-floating border border-border/45 bg-background/75 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
                   <div className="min-w-0">

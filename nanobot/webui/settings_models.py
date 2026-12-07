@@ -28,6 +28,7 @@ from nanobot.config.schema import (
     ModelPresetConfig,
     ProviderConfig,
 )
+from nanobot.providers.claude_cli_provider import resolve_claude_cli_command
 from nanobot.providers.image_generation import get_image_gen_provider
 from nanobot.providers.model_options import (
     CODEX_ULTRAFAST_MODELS,
@@ -161,6 +162,11 @@ def _provider_config_updates(
 
     if query_has_alias(query, "use_proxy", "useProxy"):
         updates["use_proxy"] = parse_bool(query_first_alias(query, "use_proxy", "useProxy") or "", "use_proxy")
+    if query_has_alias(query, "managed_tools", "managedTools"):
+        updates["managed_tools"] = parse_bool(
+            query_first_alias(query, "managed_tools", "managedTools") or "",
+            "managed_tools",
+        )
 
     for snake, camel in (
         ("extra_headers", "extraHeaders"),
@@ -219,6 +225,14 @@ def provider_configured_for_settings(
 ) -> bool:
     if spec.is_oauth:
         return bool(oauth_status(spec)["configured"])
+    if spec.backend == "claude_cli":
+        # Local CLI route: readiness is the installed CLI (its configured
+        # command must resolve on this host), not HTTP credentials. The CLI
+        # owns its local login, which is not verified here — settings hot
+        # paths must not spawn ``claude auth status``.
+        return resolve_claude_cli_command(
+            getattr(provider_config, "command", None) or "claude"
+        ) is not None
     if provider_requires_api_base(spec):
         return bool(provider_config.api_base)
     if provider_requires_api_key(spec):
@@ -291,6 +305,7 @@ def _provider_settings_row(
     oauth_status_reader: OAuthStatusReader,
 ) -> dict[str, Any]:
     oauth_status = oauth_status_reader(spec) if spec.is_oauth else None
+    is_cli_provider = spec.backend == "claude_cli"
     request_apis = (
         provider_config.api.supported_apis
         if provider_config.api is not None and spec.is_direct else spec.request_apis
@@ -304,7 +319,9 @@ def _provider_settings_row(
             if oauth_status is not None
             else provider_configured_for_settings(spec, provider_config, oauth_status_reader)
         ),
-        "auth_type": "oauth" if spec.is_oauth else "api_key",
+        "auth_type": (
+            "oauth" if spec.is_oauth else ("cli" if is_cli_provider else "api_key")
+        ),
         "api_key_required": provider_requires_api_key(spec),
         "api_key_hint": mask_secret_hint(provider_config.api_key),
         "api_base": provider_config.api_base,
@@ -328,6 +345,17 @@ def _provider_settings_row(
     }
     if spec.backend == "openai_codex":
         row["codex_ultrafast_models"] = list(CODEX_ULTRAFAST_MODELS)
+    if is_cli_provider:
+        # The local CLI command is the only credential-free setting for this
+        # route; the WebUI shows it for status and guidance, never a key/base.
+        row["cli_command"] = str(getattr(provider_config, "command", None) or "claude")
+        row["cli_tools"] = list(getattr(provider_config, "tools", None) or [])
+        row["cli_managed_tools"] = bool(getattr(provider_config, "managed_tools", False))
+        row["cli_tools_mode"] = (
+            "managed"
+            if row["cli_managed_tools"]
+            else "narrow" if row["cli_tools"] else "off"
+        )
     if oauth_status is not None:
         row["oauth_account"] = oauth_status["account"]
         row["oauth_expires_at"] = oauth_status["expires_at"]
@@ -1694,6 +1722,11 @@ def update_provider_settings(
             "api_base",
             *_provider_advanced_field_names(spec),
         }
+        if spec.backend == "claude_cli":
+            # The managed-tools opt-in is the only CLI-route setting the WebUI
+            # writes; the narrow ``tools`` allowlist stays config-file-only so
+            # the UI can never broaden the route's tool access.
+            allowed.add("managed_tools")
         if spec.is_named_custom:
             allowed.add("display_name")
         if spec.provider_api_configurable:
@@ -1712,6 +1745,12 @@ def update_provider_settings(
         if _provider_display_name_exists(config, display_name, exclude_key=provider_key):
             raise WebUISettingsError("provider already exists", status=409)
 
+    if spec.backend == "claude_cli" and "managed_tools" in updates:
+        if updates["managed_tools"]:
+            # Enabling managed mode atomically replaces the mutually
+            # exclusive narrow allowlist. Disabling it leaves the allowlist
+            # untouched, so a save can never broaden tool access.
+            updates["tools"] = []
     updated_provider_config = request_settings.validate_request_config(provider_config, updates)
     if updated_provider_config.api != provider_config.api:
         candidates = [

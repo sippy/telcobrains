@@ -14,6 +14,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, Literal, cast
+from zoneinfo import ZoneInfo
 
 import json_repair
 from loguru import logger
@@ -40,6 +41,8 @@ from nanobot.utils.cancellation import shield_and_drain
 from nanobot.utils.helpers import sanitize_surrogates_deep
 
 if TYPE_CHECKING:
+    from nanobot.agent.tools.dispatch import ToolDispatch
+    from nanobot.agent.tools.registry import ToolRegistry
     from nanobot.llm_usage.models import LLMCallRecord
 
 STREAM_IDLE_TIMEOUT_ENV = "NANOBOT_STREAM_IDLE_TIMEOUT_S"
@@ -275,15 +278,30 @@ class ProviderCallContext:
     hooks, while every other provider inherits the context-free delegation.
     ``session_id`` gives providers a stable conversation-scoped routing key
     without exposing that identity in the public message transcript.
+    ``workspace`` names the owning conversation's workspace directory when the
+    turn runs with a scoped workspace; providers may bind provider-owned state
+    to it so a saved session cannot be resumed from a different scope.
+    ``tool_registry`` carries the active turn's own tool registry (supplied by
+    the agent runner) for providers that execute tools through the turn's
+    dispatch boundary (the Claude CLI tool bridge); it is None for calls made
+    outside an agent turn, which cannot authorize tool execution.
+    ``tool_dispatch`` carries the active turn's tool dispatch boundary (the
+    registry, the turn's hook chain, and the turn's policy accounting) supplied
+    by the agent runner, so a provider-hosted client (the Claude CLI tool
+    bridge) executes every call through exactly the same execution, policy,
+    and observability boundary as the turn's own model-initiated tool calls;
+    it is None for calls made outside an agent turn.
     """
 
     conversation_state: ProviderConversationState | None = field(default=None, repr=False)
     context_window_tokens: int | None = None
     session_id: str | None = field(default=None, repr=False)
+    workspace: str | None = field(default=None, repr=False)
     events: EventSink = field(default=NO_EVENTS, repr=False, compare=False)
     # None opts out (auxiliary calls); an empty name denotes an unnamed preset.
     response_preset: str | None = None
     response_is_fallback: bool = False
+    tool_registry: ToolRegistry | None = field(default=None, repr=False, compare=False)
     model_options: ModelOptions = ModelOptions()
     # A pre-request compactor must fit this budget before sending the pending input.
     compaction_input_budget: int | None = None
@@ -292,6 +310,14 @@ class ProviderCallContext:
     on_native_compaction: Callable[[ProviderConversationState], Awaitable[None]] | None = field(
         default=None, repr=False, compare=False,
     )
+    tool_dispatch: ToolDispatch | None = field(default=None, repr=False, compare=False)
+    # An explicit WebUI retry starts fresh; this binding is for attestation only.
+    # Set only for an explicit user-initiated WebUI recovery continuation on the
+    # Claude CLI route: when no safe native resume is available, the provider may
+    # open a fresh session seeded with a bounded rendering of the saved
+    # conversation context instead of refusing. It never authorizes a retry, a
+    # fallback to another provider, or any call outside that one turn.
+    claude_recovery_continuation: bool = False
 
     @property
     def accepted_compaction(self) -> NativeCompaction | None:
@@ -350,6 +376,11 @@ class LLMResponse:
     # Routing wrappers may preserve or discard an incoming provider-owned
     # continuation independently of the final fallback error's retry policy.
     preserve_provider_state_on_error: bool | None = field(default=None, repr=False)
+    # True when the provider fail-closed refused the recorded provider state
+    # itself (for example a binding, login-identity, or unverifiable-login
+    # refusal): the state can never be resumed from this conversation again,
+    # so the turn's session may drop it instead of being refused forever.
+    provider_state_discarded: bool = field(default=False, repr=False)
     # Structured error metadata used by retry policy when finish_reason == "error".
     error_status_code: int | None = None
     error_kind: str | None = None  # e.g. "timeout", "connection"
@@ -477,6 +508,10 @@ def is_safe_policy_code(value: object) -> bool:
 
 class LLMProvider(ABC):
     """Base class for LLM providers."""
+
+    # Tool-free providers (e.g. the explicit Claude CLI route) set this to False so
+    # the runner never sends them tool definitions they would refuse.
+    supports_tool_calls: bool = True
 
     # Trusted local-route declaration. The base value fails closed: only a
     # provider that positively declares a local deployment (from its trusted
@@ -1693,7 +1728,7 @@ class LLMProvider(ABC):
         # A plain 403 can be a policy or permission rejection, not bad credentials.
         if kind in {"authentication", "oauth_auth_required"} or response.error_status_code == 401:
             return "authentication"
-        if kind in {"connection", "timeout", "image_request_rejected", "policy_rejection"}:
+        if kind in {"connection", "timeout", "image_request_rejected", "usage_limit", "policy_rejection"}:
             return kind
         if response.error_status_code == 429:
             return "rate_limit"

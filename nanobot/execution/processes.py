@@ -57,8 +57,15 @@ async def spawn_process_tree(
     *,
     stdin: int = asyncio.subprocess.DEVNULL,
     capture_output: bool = True,
+    reader_limit: int | None = None,
 ) -> ProcessTree:
-    """Start a prepared command in its own process group or Windows job."""
+    """Start a prepared command in its own process group or Windows job.
+
+    ``reader_limit`` sets the asyncio ``StreamReader`` line limit for the
+    captured pipes. ``None`` keeps asyncio's default (64 KiB), which is what
+    every other caller wants; a caller that legitimately expects lines larger
+    than the default must opt in explicitly.
+    """
     if isinstance(command, list):
         executable = shutil.which(command[0], path=env.get("PATH", ""))
         if executable is None:
@@ -89,18 +96,21 @@ async def spawn_process_tree(
     job = _create_windows_job() if _IS_WINDOWS else None
     creationflags = job.creation_flags if job is not None else 0
     output = asyncio.subprocess.PIPE if capture_output else asyncio.subprocess.DEVNULL
+    # ``None`` must be omitted entirely: create_subprocess_* forwards the value to
+    # StreamReader, which only applies its own 64 KiB default when limit is absent.
+    limit_kwargs = {} if reader_limit is None else {"limit": reader_limit}
     process = None
     try:
         if isinstance(launch, str):
             process = await asyncio.create_subprocess_shell(
                 launch, stdin=stdin, stdout=output, stderr=output, cwd=cwd, env=env,
-                creationflags=creationflags,
+                creationflags=creationflags, **limit_kwargs,
             )
         else:
             process = await asyncio.create_subprocess_exec(
                 *launch, stdin=stdin, stdout=output, stderr=output, cwd=cwd, env=env,
-                creationflags=creationflags,
-                start_new_session=not _IS_WINDOWS,
+                creationflags=creationflags, start_new_session=not _IS_WINDOWS,
+                **limit_kwargs,
             )
         if job is not None:
             job.assign_and_resume(process.pid)

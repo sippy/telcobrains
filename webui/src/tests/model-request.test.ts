@@ -275,3 +275,16 @@ it.each([false, true])("shows the active system graph immediately after compacti
   expect(composerContextSnapshots(transcript.messages, transcript.modelRequests).map((snapshot) => snapshot.graph))
     .toEqual([systemGraph, systemGraph]);
 });
+
+it.each([
+  ["claude_cli", "claude_cli/claude-sonnet-4-5-20250929", true],
+  ["openai", "gpt-x", false],
+] as const)("marks the Claude CLI route in usage snapshots (provider=%s)", (provider, model, expected) => {
+  const transcript = new ThreadTranscript();
+  project(transcript, { ...envelope, event: "user_message", text: "hi", starts_turn: true, turn_seq: 0 });
+  project(transcript, request(1, { phase: "completed", usage: { prompt_tokens: 100, completion_tokens: 10 }, round_usages: rounds(1) }));
+  project(transcript, { ...envelope, event: "message", text: "answer", turn_seq: 2,
+    response_sources: [{ provider, model, preset: "preset" }] });
+  project(transcript, { ...envelope, event: "turn_end", turn_seq: 3 });
+  expect(composerUsageSnapshots(transcript.messages, transcript.modelRequests).at(-1)?.claudeCli).toBe(expected);
+});

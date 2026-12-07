@@ -14,6 +14,10 @@ from nanobot.utils.helpers import estimate_prompt_tokens_chain
 
 _PROVIDER_STATE_OUTPUT_META = "provider_state_output"
 _PROVIDER_STATE_BOUNDARY_META = "provider_state_boundary"
+# The runner's local projection of a failed model response. It is a display
+# artifact, never provider output, so providers resuming provider-owned state
+# can recognize it in a pending delta and keep it out of native history.
+MODEL_ERROR_PLACEHOLDER = "[Assistant reply unavailable due to model error.]"
 
 
 def allows_conversation_message_merge(message: dict[str, Any]) -> bool:
@@ -145,6 +149,21 @@ class ProviderConversationStateController:
         supplemental = deepcopy(supplemental_messages or [])
         self._request_messages = deepcopy(request_messages)
         durable_pending = deepcopy([*self._state.pending_messages, *request_messages])
+        if durable_pending and len(supplemental) == 1:
+            # The tool-free governance path re-passes exactly one supplemental tail:
+            # the current turn's message, which the loop already staged into the
+            # resumable provider state. Drop that single duplicate so the durable
+            # delta stays exactly one new message; no other supplemental message is
+            # ever dropped, so other providers' shapes are untouched.
+            tail = supplemental[0]
+            last = durable_pending[-1]
+            if (
+                isinstance(tail, dict)
+                and isinstance(last, dict)
+                and tail.get("role") == last.get("role")
+                and tail.get("content") == last.get("content")
+            ):
+                supplemental = []
         request_state = self._state.with_pending_messages([*durable_pending, *supplemental])
         boundary = len(messages)
 
@@ -200,6 +219,16 @@ class ProviderConversationStateController:
                 and LLMProvider.is_transient_response(response)
             )
         ):
+            candidate = response.provider_state
+            if (
+                candidate is not None
+                and response.preserve_provider_state_on_error is True
+                and self._provider.can_resume_conversation_state(candidate, self._model)
+            ):
+                # A provider proving the error predates any generation may hand
+                # over the state to keep (e.g. a freshly created native session
+                # that refused the first turn).
+                self._state = candidate
             if self._state is not None and self._request_messages:
                 self._state = self._state.with_pending_messages([
                     *self._state.pending_messages,

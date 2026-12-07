@@ -1304,4 +1304,203 @@ describe("Settings providers", () => {
     expect(JSON.parse(update.extraBody)).toEqual({ tools: [{ type: "web_search" }] });
   });
 
+  const claudeCliProvider = {
+    name: "claude_cli",
+    label: "Claude CLI",
+    configured: true,
+    auth_type: "cli" as const,
+    api_key_required: false,
+    cli_command: "/home/user/.local/bin/claude",
+  };
+  const claudeCliPreset = {
+    name: "claude-haiku",
+    label: "claude-haiku",
+    active: false,
+    is_default: false,
+    model: "claude_cli/haiku",
+    provider: "claude_cli",
+    resolved_provider: "claude_cli",
+    max_tokens: 8192,
+    context_window_tokens: 200000,
+    temperature: 0.1,
+    reasoning_effort: null,
+  };
+
+  it("shows the local Claude CLI setup state without key or base fields", async () => {
+    const user = userEvent.setup();
+    const payload = settingsPayload();
+    payload.providers = [claudeCliProvider];
+    payload.model_presets = [...payload.model_presets, claudeCliPreset];
+    renderProviderManager({ initialSection: "models", initialSettings: payload });
+    await user.click(screen.getByRole("button", { name: "Claude CLI" }));
+    const dialog = screen.getByRole("dialog", { name: "Claude CLI" });
+    expect(within(dialog).getByText("Ready")).toBeInTheDocument();
+    expect(within(dialog).getByText(/claude auth login/i)).toBeInTheDocument();
+    expect(within(dialog).getByText("/home/user/.local/bin/claude")).toBeInTheDocument();
+    expect(within(dialog).getByText("Model presets")).toBeInTheDocument();
+    expect(within(dialog).getByText("claude-haiku")).toBeInTheDocument();
+    expect(within(dialog).getByText("claude_cli/haiku")).toBeInTheDocument();
+    expect(within(dialog).queryByLabelText("API key", { selector: "input" })).not.toBeInTheDocument();
+    expect(within(dialog).queryByLabelText("API URL")).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("button", { name: "Add provider" })).not.toBeInTheDocument();
+    // The managed-tools control is the only writable CLI-route setting, and
+    // save stays disabled until it changes.
+    expect(within(dialog).getByText("Effective mode: Off")).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Save provider" })).toBeDisabled();
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("dialog", { name: "Manage providers" })).toBeVisible();
+    expect(requestMutationMock).not.toHaveBeenCalled();
+  });
+
+  it("confirms before enabling managed tools and saves the opt-in", async () => {
+    const user = userEvent.setup();
+    const provider = { ...claudeCliProvider, cli_managed_tools: false, cli_tools: [], cli_tools_mode: "off" as const };
+    const payload = settingsPayload();
+    payload.providers = [provider];
+    requestMutationMock.mockResolvedValueOnce({
+      ...payload,
+      providers: [{ ...provider, cli_managed_tools: true, cli_tools_mode: "managed" as const }],
+    });
+    renderProviderManager({ initialSection: "models", initialSettings: payload });
+    await user.click(screen.getByRole("button", { name: "Claude CLI" }));
+    const dialog = screen.getByRole("dialog", { name: "Claude CLI" });
+    expect(within(dialog).getByText("Effective mode: Off")).toBeInTheDocument();
+    expect(within(dialog).getByRole("switch", { name: "Managed tools" })).toHaveAttribute("aria-checked", "false");
+    await user.click(within(dialog).getByRole("switch", { name: "Managed tools" }));
+    const confirm = screen.getByRole("dialog", { name: "Enable managed tools?" });
+    expect(within(confirm).getByText(/file writes and shell command execution/i)).toBeInTheDocument();
+    expect(within(confirm).getByText(/Native Claude Code tools stay disabled/i)).toBeInTheDocument();
+    expect(requestMutationMock).not.toHaveBeenCalled();
+    await user.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    expect(within(dialog).getByRole("button", { name: "Save provider" })).toBeDisabled();
+    await user.click(within(dialog).getByRole("switch", { name: "Managed tools" }));
+    await user.click(
+      within(screen.getByRole("dialog", { name: "Enable managed tools?" })).getByRole("button", { name: "Enable" }),
+    );
+    // Enabling only arms the draft; the explicit save writes the setting.
+    await user.click(within(dialog).getByRole("button", { name: "Save provider" }));
+    await waitFor(() => {
+      expect(requestMutationMock).toHaveBeenCalledWith(
+        "settings.provider.update",
+        expect.objectContaining({ provider: "claude_cli", managedTools: true }),
+        20_000,
+      );
+    });
+    // The response reloads the provider row; reopening shows managed mode.
+    await waitFor(() => expect(screen.getByRole("dialog", { name: "Manage providers" })).toBeVisible());
+    await user.click(screen.getByRole("button", { name: "Claude CLI" }));
+    const reloaded = screen.getByRole("dialog", { name: "Claude CLI" });
+    expect(within(reloaded).getByText("Effective mode: Managed")).toBeInTheDocument();
+    expect(within(reloaded).getByRole("button", { name: "Save provider" })).toBeDisabled();
+  });
+
+  it("disables managed tools without confirmation and saves the disable", async () => {
+    const user = userEvent.setup();
+    const provider = { ...claudeCliProvider, cli_managed_tools: true, cli_tools: [], cli_tools_mode: "managed" as const };
+    const payload = settingsPayload();
+    payload.providers = [provider];
+    requestMutationMock.mockResolvedValueOnce({
+      ...payload,
+      providers: [{ ...provider, cli_managed_tools: false, cli_tools_mode: "off" as const }],
+    });
+    renderProviderManager({ initialSection: "models", initialSettings: payload });
+    await user.click(screen.getByRole("button", { name: "Claude CLI" }));
+    const dialog = screen.getByRole("dialog", { name: "Claude CLI" });
+    expect(within(dialog).getByText("Effective mode: Managed")).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("switch", { name: "Managed tools" }));
+    // Disabling only removes the opt-in, so it needs no confirmation.
+    expect(screen.queryByRole("dialog", { name: "Enable managed tools?" })).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Save provider" }));
+    await waitFor(() => {
+      expect(requestMutationMock).toHaveBeenCalledWith(
+        "settings.provider.update",
+        expect.objectContaining({ provider: "claude_cli", managedTools: false }),
+        20_000,
+      );
+    });
+    await waitFor(() => expect(screen.getByRole("dialog", { name: "Manage providers" })).toBeVisible());
+    await user.click(screen.getByRole("button", { name: "Claude CLI" }));
+    expect(
+      within(screen.getByRole("dialog", { name: "Claude CLI" })).getByText("Effective mode: Off"),
+    ).toBeInTheDocument();
+  });
+
+  it("shows the effective narrow mode with its config-file allowlist", async () => {
+    const user = userEvent.setup();
+    const provider = {
+      ...claudeCliProvider,
+      cli_managed_tools: false,
+      cli_tools: ["read_file", "current_time"],
+      cli_tools_mode: "narrow" as const,
+    };
+    const payload = settingsPayload();
+    payload.providers = [provider];
+    renderProviderManager({ initialSection: "models", initialSettings: payload });
+    await user.click(screen.getByRole("button", { name: "Claude CLI" }));
+    const dialog = screen.getByRole("dialog", { name: "Claude CLI" });
+    expect(within(dialog).getByText("Effective mode: Narrow (read_file, current_time)")).toBeInTheDocument();
+    // The narrow allowlist itself is config-file-managed: the UI offers no
+    // way to add or remove its entries.
+    expect(within(dialog).queryByRole("combobox", { name: "Tools" })).not.toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Save provider" })).toBeDisabled();
+  });
+
+  it("guides a missing Claude CLI without requesting credentials", async () => {
+    const user = userEvent.setup();
+    const payload = settingsPayload();
+    payload.providers = [{ ...claudeCliProvider, configured: false, cli_command: "claude" }];
+    renderProviderManager({ initialSection: "models", initialSettings: payload });
+    await user.click(screen.getByRole("button", { name: "Add provider" }));
+    await user.click(await screen.findByRole("option", { name: "Claude CLI" }));
+    const dialog = screen.getByRole("dialog", { name: "Claude CLI" });
+    expect(within(dialog).getByText("Claude CLI not found")).toBeInTheDocument();
+    expect(within(dialog).getByText(/providers\.claude_cli\.command/)).toBeInTheDocument();
+    expect(within(dialog).queryByLabelText("API key", { selector: "input" })).not.toBeInTheDocument();
+    expect(within(dialog).queryByLabelText("API URL")).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.getByRole("dialog", { name: "Manage providers" })).toBeVisible());
+    expect(requestMutationMock).not.toHaveBeenCalled();
+  });
+
+  it("creates a Claude CLI preset without an API key or base", async () => {
+    const user = userEvent.setup();
+    const payload = settingsPayload();
+    payload.providers = [claudeCliProvider];
+    requestMutationMock.mockResolvedValueOnce({
+      ...payload,
+      created_model_preset: "cli-preset",
+      model_presets: [
+        ...payload.model_presets,
+        { ...claudeCliPreset, active: true },
+      ],
+      model_call_order: [...payload.model_call_order, "cli-preset"],
+    });
+    renderSettingsView({ initialSection: "models", initialSettings: payload });
+    await user.click(screen.getByRole("button", { name: "New preset" }));
+    await user.type(screen.getByRole("textbox", { name: "Preset name" }), "CLI preset");
+    // The only configured provider is preselected, and CLI providers have
+    // neither key nor base fields.
+    const providerPicker = screen.getByRole("combobox", { name: "Claude CLI" });
+    expect(providerPicker).toHaveTextContent("Claude CLI");
+    expect(screen.queryByLabelText("API key", { selector: "input" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("API URL")).not.toBeInTheDocument();
+    const model = screen.getByRole("combobox", { name: "Select model" });
+    await user.click(model);
+    fireEvent.change(model, { target: { value: "claude_cli/haiku" } });
+    await user.keyboard("{Enter}");
+    const saveButton = within(screen.getByTestId("model-preset-editor")).getByRole("button", { name: "Save", hidden: true });
+    expect(saveButton).toBeEnabled();
+    fireEvent.click(saveButton);
+    await waitFor(() => {
+      expect(requestMutationMock).toHaveBeenCalledWith(
+        "settings.model_configuration.create",
+        expect.objectContaining({
+          name: "CLI preset",
+          model: "claude_cli/haiku",
+          provider: "claude_cli",
+        }),
+        20_000,
+      );
+    });
+  });
 });

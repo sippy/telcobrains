@@ -68,6 +68,7 @@ from nanobot.events import NO_EVENTS, AgentEvent, EventSink
 from nanobot.execution.files import exclude_file_paths
 from nanobot.llm_usage.context import source_from_request
 from nanobot.providers.base import LLMProvider, LLMUsage, ProviderConversationState
+from nanobot.providers.claude_cli_provider import ClaudeCLIProvider
 from nanobot.providers.factory import ProviderSnapshot
 from nanobot.providers.fallback_provider import FallbackProvider
 from nanobot.providers.model_options import ModelOptions
@@ -1512,6 +1513,15 @@ class AgentLoop:
             message_metadata=_prompt_scope_metadata(request_metadata),
             session_metadata=_prompt_scope_metadata(session.metadata) if session is not None else None,
         )
+        # An explicit WebUI recovery continuation on the Claude CLI route may
+        # need the provider to open a fresh session seeded from the saved
+        # conversation context when no safe native resume is available. Every
+        # other shape of this route is unchanged.
+        claude_recovery_continuation = (
+            initial_message is not None
+            and initial_message.metadata.get(RECOVERY_INBOUND_METADATA_KEY) is not None
+            and isinstance(runtime.provider, ClaudeCLIProvider)
+        )
         include_memory = session is None or session.policy.persist
         effective_tools = tools if tools is not None else self.tools
         has_cron = effective_tools.has("cron")
@@ -1521,6 +1531,8 @@ class AgentLoop:
             workspace=effective_scope.project_path,
             include_memory=include_memory,
             has_cron=has_cron,
+            # This route supplies its own contract after authorizing the bridge.
+            include_tool_guidance=not isinstance(runtime.provider, ClaudeCLIProvider),
         )
         if initial_message is not None and turn_continuation.internal_continuation_inbound(initial_message.metadata):
             build_transcript = transcript_builder
@@ -1664,6 +1676,7 @@ class AgentLoop:
                     execution_scope.continuation_prompt if execution_scope is not None else None
                 ),
                 provider_state=provider_state,
+                claude_recovery_continuation=claude_recovery_continuation,
                 llm_usage_source=source_from_request(
                     active_session_key,
                     channel=request_ctx.channel,
@@ -1674,7 +1687,25 @@ class AgentLoop:
                 next_turn_input_reserve_tokens=self.compactor_next_turn_input_reserve_tokens,
             ))
         if session is not None and retain_session_state:
-            session.provider_state = result.provider_state
+            if result.provider_state is not None or result.stop_reason != "error":
+                # The provider produced a new binding, handed the recorded
+                # state back over a transient failure, or the turn did not
+                # fail: assign it as-is.
+                session.provider_state = result.provider_state
+            elif (
+                result.provider_state_discarded
+                and not claude_recovery_continuation
+                and session.provider_state is not None
+            ):
+                # An ordinary turn was refused fail-closed on the recorded
+                # provider state itself (binding, login identity, or
+                # unverifiable login). Drop it: a refused state can never be
+                # resumed from this conversation again, and keeping it would
+                # refuse every later turn instead of letting the next
+                # authorized turn open a fresh session from the saved context.
+                # A failed recovery continuation keeps the previous binding so
+                # the manual choice is re-offered.
+                session.provider_state = None
         if result.stop_reason == "max_iterations":
             logger.warning("Max iterations ({}) reached", self.max_iterations)
         if result.stop_reason == "max_iterations" or result.pending_stream_content is not None:

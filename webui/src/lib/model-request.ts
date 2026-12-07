@@ -2,7 +2,15 @@ import type { UIMessage, UIModelRequestSnapshot } from "@/lib/types";
 
 export type ComposerUsageSnapshot = Pick<UIMessage,
   "id" | "turnId" | "createdAt" | "completedAt" | "usage" | "roundUsages" | "contextWindowTokens"
-> & { compacted?: boolean; estimatedContextTokens?: number };
+> & { compacted?: boolean; estimatedContextTokens?: number; claudeCli?: boolean };
+
+/** The gateway provider name for the Claude Code CLI route (``PROVIDER_NAME``). */
+const CLAUDE_CLI_PROVIDER = "claude_cli";
+
+/** Whether the turn's response was produced by the Claude Code CLI route. */
+function isClaudeCliResponse(row: Pick<UIMessage, "responseSources">): boolean {
+  return row.responseSources?.some((source) => source.provider === CLAUDE_CLI_PROVIDER) ?? false;
+}
 
 export function reconcileModelRequest(
   current: UIModelRequestSnapshot | undefined,
@@ -52,7 +60,8 @@ export function composerUsageSnapshots(
       }
       return [{ id: row.id, turnId: row.turnId, createdAt: row.createdAt, compacted,
         completedAt: snapshot.completedAt ?? row.completedAt, usage: snapshot.usage,
-        roundUsages: snapshot.roundUsages, contextWindowTokens: snapshot.contextWindowTokens }];
+        roundUsages: snapshot.roundUsages, contextWindowTokens: snapshot.contextWindowTokens,
+        claudeCli: isClaudeCliResponse(row) }];
     }
     if (row.kind === "compaction" && row.compaction?.phase === "succeeded") {
       return [{ id: row.id, createdAt: row.createdAt, compacted: true,
@@ -60,7 +69,7 @@ export function composerUsageSnapshots(
         contextWindowTokens: row.compaction.contextSnapshot?.contextWindowTokens }];
     }
     if (row.role !== "assistant" || row.kind === "trace" || row.isStreaming) return [];
-    return [row];
+    return [{ ...row, claudeCli: isClaudeCliResponse(row) }];
   });
   // Proactive requests can precede any body. They need usage, not placeholder rows.
   const unanchored = Array.from(snapshots, ([turnId, snapshot]) => ({

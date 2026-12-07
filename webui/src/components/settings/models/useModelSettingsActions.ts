@@ -468,7 +468,12 @@ export function useModelSettingsActions({
           : null;
       if (supportName && !(await installCapabilities([supportName]))) return false;
       const update: ProviderSettingsUpdate = { provider: providerName };
-      if (!isOauthProvider) {
+      const isCliProvider = provider.auth_type === "cli";
+      if (isCliProvider) {
+        // The local CLI route owns its login; the WebUI writes only its
+        // managed-tool opt-in and never sends credentials for it.
+        update.managedTools = providerForm.managedTools;
+      } else if (!isOauthProvider) {
         update.apiKey = apiKey || undefined;
         update.apiBase = providerForm.apiBase.trim();
         if (provider.is_custom) update.displayName = providerForm.displayName.trim();

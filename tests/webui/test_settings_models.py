@@ -420,3 +420,101 @@ def test_structured_api_declarations_can_be_set_and_cleared() -> None:
         config, MutationParams({"name": name, "api": None}), oauth_status=_oauth_status,
     )
     assert config.model_presets[name].api is None
+
+
+# --- Claude CLI managed-tools opt-in ---------------------------------------
+
+def _claude_cli_row(config: Config) -> dict[str, Any]:
+    payload = model_settings_payload(config, oauth_status=_oauth_status)
+    return next(row for row in payload["providers"] if row["name"] == "claude_cli")
+
+
+def test_claude_cli_managed_tools_enable_replaces_narrow_allowlist() -> None:
+    config = Config.model_validate({
+        "providers": {"claude_cli": {
+            "command": "claude", "tools": ["read_file"],
+        }},
+    })
+    changed, restart_required = update_provider_settings(
+        config, {"provider": ["claude_cli"], "managedTools": ["true"]},
+    )
+    assert changed is True
+    assert restart_required is False
+    # Enabling managed mode atomically replaces the mutually exclusive
+    # narrow allowlist so the saved config always stays valid.
+    assert config.providers.claude_cli.managed_tools is True
+    assert config.providers.claude_cli.tools == []
+    row = _claude_cli_row(config)
+    assert row["cli_tools_mode"] == "managed"
+    assert row["cli_managed_tools"] is True
+    assert row["cli_tools"] == []
+
+
+def test_claude_cli_managed_tools_disable_never_broadens() -> None:
+    config = Config.model_validate({
+        "providers": {"claude_cli": {"command": "claude", "managedTools": True, "tools": []}},
+    })
+    changed, restart_required = update_provider_settings(
+        config, {"provider": ["claude_cli"], "managedTools": ["false"]},
+    )
+    assert changed is True
+    assert restart_required is False
+    # Disabling only removes the managed opt-in; it must not re-add narrow
+    # tools or otherwise broaden the route's tool access.
+    assert config.providers.claude_cli.managed_tools is False
+    assert config.providers.claude_cli.tools == []
+    row = _claude_cli_row(config)
+    assert row["cli_tools_mode"] == "off"
+    assert row["cli_managed_tools"] is False
+    assert row["cli_tools"] == []
+
+
+def test_claude_cli_managed_tools_off_save_keeps_narrow_allowlist_untouched() -> None:
+    config = Config.model_validate({
+        "providers": {"claude_cli": {"command": "claude", "tools": ["read_file"]}},
+    })
+    # A disable request on an already-off route is a no-op for the narrow
+    # allowlist: off/narrow behavior is config-file-managed, not UI-managed.
+    changed, _ = update_provider_settings(
+        config, {"provider": ["claude_cli"], "managedTools": ["false"]},
+    )
+    assert changed is False
+    assert config.providers.claude_cli.tools == ["read_file"]
+    row = _claude_cli_row(config)
+    assert row["cli_tools_mode"] == "narrow"
+    assert row["cli_tools"] == ["read_file"]
+
+
+def test_claude_cli_row_reports_effective_mode_without_credentials() -> None:
+    config = Config.model_validate({
+        "providers": {"claude_cli": {"command": "/opt/claude", "tools": ["read_file"]}},
+    })
+    row = _claude_cli_row(config)
+    assert row["cli_tools_mode"] == "narrow"
+    assert row["cli_tools"] == ["read_file"]
+    assert row["cli_managed_tools"] is False
+    assert row["api_key_hint"] is None
+    assert row["api_base"] is None
+    assert "api_key" not in row
+
+
+def test_claude_cli_managed_tools_rejected_for_ordinary_providers() -> None:
+    config = Config()
+    config.providers.openai.api_key = "fixture"
+    with pytest.raises(WebUISettingsError, match="managed_tools is not supported"):
+        update_provider_settings(
+            config, {"provider": ["openai"], "managedTools": ["true"]},
+        )
+    with pytest.raises(WebUISettingsError, match="managed_tools must be boolean"):
+        update_provider_settings(
+            config, {"provider": ["claude_cli"], "managedTools": ["sometimes"]},
+        )
+
+
+def test_claude_cli_managed_tools_accepts_snake_case_alias() -> None:
+    config = Config()
+    changed, _ = update_provider_settings(
+        config, {"provider": ["claude_cli"], "managed_tools": ["1"]},
+    )
+    assert changed is True
+    assert config.providers.claude_cli.managed_tools is True

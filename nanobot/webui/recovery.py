@@ -71,6 +71,8 @@ class RecoveryCoordinator:
         repr=False,
     )
 
+    _action_lock: asyncio.Lock = dataclasses.field(default_factory=asyncio.Lock, init=False, repr=False)
+
     def register_recovery_task(self, session_key: str, task: asyncio.Task[Any]) -> None:
         """Track the task that owns an explicit recovery continuation."""
         self._active_recovery_tasks[session_key] = task
@@ -178,8 +180,9 @@ class RecoveryCoordinator:
         session = await self.sessions.state.get(session_key)
         state = recovery_state_from_metadata(session.metadata)
         if failure_kind == "model":
-            # The turn has already saved its transcript and tool results. Use
-            # that context, never resend the user's message or replay tools.
+            # Every provider continues from saved context, without replaying tools:
+            # a manual Continue is user-initiated and follows the ordinary
+            # eligibility rules below (never retried automatically).
             reply_preserved = bool(session.messages and session.messages[-1].get("_interrupted") is True)
             input_rejected = (
                 failure_error_kind in {"unsupported_image", "image_request_rejected"}
@@ -192,10 +195,9 @@ class RecoveryCoordinator:
                 recovery_id=uuid4().hex,
                 attempts=cast(int, state.get("attempts", 0)) if state else 0,
                 reason="input_rejected" if input_rejected else "model_request_failed",
-                # A policy rejection is never retried automatically; a manual
-                # Continue (same provider/model, user-initiated) follows the
-                # ordinary eligibility rules below.
-                can_continue=not input_rejected and any(message.get("role") == "user" for message in session.messages),
+                can_continue=not input_rejected and any(
+                    message.get("role") == "user" for message in session.messages
+                ),
             )
             result["failure_error_kind"] = failure_error_kind or "unknown"
             if (
@@ -236,6 +238,10 @@ class RecoveryCoordinator:
         await self._publish(chat_id, recovered)
 
     async def handle_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        async with self._action_lock:
+            return await self._handle_action(action, payload)
+
+    async def _handle_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Apply an authenticated continue/dismiss operation."""
         chat_id = payload.get("chat_id")
         recovery_id = payload.get("recovery_id")
@@ -448,6 +454,7 @@ class RecoveryCoordinator:
                 },
                 session_key_override=session.key,
                 require_existing_session=True,
+                session_generation=session.generation,
             )
         )
 

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import sys
 from copy import deepcopy
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -13,9 +15,12 @@ from nanobot.agent.session_inbox import SessionInboxes
 from nanobot.agent.turn_delivery import TurnDeliveryFactory
 from nanobot.bus.events import InboundMessage, OutboundMessage
 from nanobot.bus.queue import MessageBus
+from nanobot.channels.websocket.runtime import WebSocketConfig
 from nanobot.providers.base import GenerationSettings, LLMProvider, LLMResponse, ToolCallRequest
+from nanobot.providers.claude_cli_provider import ClaudeCLIProvider
 from nanobot.providers.openai_compat_provider import OpenAICompatProvider
 from nanobot.runtime_context import public_history_message
+from nanobot.security.workspace_access import WORKSPACE_SCOPE_METADATA_KEY
 from nanobot.session.manager import SessionManager
 from nanobot.session.recovery import (
     PENDING_USER_TURN_KEY,
@@ -25,6 +30,7 @@ from nanobot.session.recovery import (
 )
 from nanobot.session.turn_continuation import INTERNAL_CONTINUATION_META
 from nanobot.session.webui_turns import WebuiTurnCoordinator, WebuiTurnRoutePolicy
+from nanobot.webui.gateway_services import build_gateway_services
 from nanobot.webui.recovery import RecoveryCoordinator
 from nanobot.webui.transcript import WebUITranscriptRecorder
 
@@ -631,3 +637,139 @@ def test_persisted_automation_input_blocks_prior_prompt_attribution(tmp_path: Pa
     assert all("_hidden_history" not in row for row in public)
     wire = OpenAICompatProvider._sanitize_messages(OpenAICompatProvider(api_key="test"), replay, model="test-model")
     assert all("_hidden_history" not in row and AUTOMATION_HISTORY_META not in row for row in wire)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_outcome", ["success", "identity_changed", "workspace_changed", "unverified_result"])
+async def test_claude_continue_seeds_saved_context_in_same_chat(tmp_path, monkeypatch, retry_outcome):
+    # A manual Continue after a failed Claude turn never blindly resends the
+    # failed input. When the recorded native session cannot be proven
+    # synchronized, the provider seeds a fresh session from the saved
+    # conversation context — same visible chat, no second user bubble, the
+    # turn's own policy — and records the new confirmed binding. A failed
+    # continuation leaves the previous binding in place and re-offers the
+    # manual choice; nothing is retried automatically.
+    fake = tmp_path / "claude"
+    fake.write_text(f"#!{sys.executable}\n" + '''
+import json, os, sys
+from pathlib import Path
+root = Path(__file__).parent
+args = sys.argv[1:]
+if args[0] == "auth":
+    print(json.dumps({"authMethod": "claude.ai", "email": os.getenv("FAKE_EMAIL", "user@example.com")}))
+    sys.exit(0)
+log = root / "calls.jsonl"
+n = len(log.read_text().splitlines()) if log.exists() else 0
+stdin = sys.stdin.buffer.read().decode()
+resume = args[args.index("--resume") + 1] if "--resume" in args else None
+system = Path(args[args.index("--system-prompt-file") + 1]).read_text() if "--system-prompt-file" in args else None
+with log.open("a") as f:
+    f.write(json.dumps({"stdin": stdin, "args": args, "system": system, "resume": resume}) + "\\n")
+if n == 1:
+    print(f"No conversation found with session ID: {resume}", file=sys.stderr)
+    sys.exit(1)
+sid = resume or (args[args.index("--session-id") + 1] if "--session-id" in args else "original-native")
+print(json.dumps({"type": "system", "subtype": "init", "session_id": sid}))
+if n == 2 and os.getenv("FAKE_WRONG_ID"):
+    sid = "unexpected-native"
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "session_id": sid,
+                  "result": ["First answer", "", "Recovered answer", "Next answer"][n]}))
+''', encoding="utf-8")
+    fake.chmod(0o700)
+    (tmp_path / "AGENTS.md").write_text("Trusted local instruction", encoding="utf-8")
+    provider = ClaudeCLIProvider(default_model="test-model", command=str(fake), cwd=str(tmp_path))
+    loop, recovery = _recovery_loop(tmp_path, provider)
+    session = await loop.sessions.state.get("websocket:chat")
+    session.metadata["title"] = "Same chat"
+    await loop.sessions.state.prepare_input(session)
+    coordinator = WebuiTurnCoordinator(loop.bus, loop.sessions, loop.schedule_background, recovery=recovery)
+    gateway = build_gateway_services(
+        config=WebSocketConfig(), bus=loop.bus, session_manager=loop.sessions,
+        static_dist_path=None, workspace_path=tmp_path, config_path=tmp_path / "config.json",
+        default_restrict_to_workspace=False, runtime_surface="browser", runtime_model_name=None,
+        runtime_capabilities_overrides=None, recovery_action=recovery.handle_action,
+    )
+    failed = "  retry this exact text\nwith a second line  \n"
+
+    async def send(content, turn_id):
+        await loop._dispatch_one(InboundMessage(
+            channel="websocket", sender_id="user", chat_id="chat", content=content,
+            metadata={"webui": True, "webui_turn_id": turn_id},
+        ), asyncio.Queue())
+
+    def calls():
+        return [json.loads(row) for row in (tmp_path / "calls.jsonl").read_text().splitlines()]
+
+    try:
+        with coordinator.connected():
+            await send("Earlier private question", "first")
+            await send(failed, "failed")
+            session = await loop.sessions.state.get(session.key)
+            state = session.metadata[RECOVERY_METADATA_KEY]
+            assert state["status"] == "awaiting_user"
+            assert state.get("can_continue", True) is True
+            assert calls()[1]["resume"] == "original-native"
+            assert loop.bus.inbound.empty()
+            await recovery.scan()
+            assert loop.bus.inbound.empty()
+            if retry_outcome == "identity_changed":
+                monkeypatch.setenv("FAKE_EMAIL", "other@example.com")
+            elif retry_outcome == "workspace_changed":
+                other = tmp_path / "other-workspace"
+                other.mkdir()
+                session.metadata[WORKSPACE_SCOPE_METADATA_KEY] = {"project_path": str(other)}
+                await loop.sessions.state.prepare_input(session)
+            elif retry_outcome == "unverified_result":
+                monkeypatch.setenv("FAKE_WRONG_ID", "1")
+            payload = {"chat_id": "chat", "recovery_id": state["recovery_id"]}
+            results = await asyncio.gather(
+                gateway.http.dispatch_webui_mutation(None, "recovery.continue", payload),
+                gateway.http.dispatch_webui_mutation(None, "recovery.continue", payload),
+            )
+            assert sorted(result.status_code for result in results) == [200, 409]
+            retry = loop.bus.inbound.get_nowait()
+            assert loop.bus.inbound.empty()
+            assert retry.session_key == session.key
+            await loop._dispatch_inbound(retry)
+            await asyncio.gather(*loop._active_tasks[session.key])
+            session = await loop.sessions.state.get(session.key)
+            # No second visible user bubble: the continuation is internal.
+            assert [public_history_message(row)["content"] for row in session.messages if row["role"] == "user"] == [
+                "Earlier private question", failed,
+            ]
+            assert session.provider_state is not None
+            if retry_outcome != "success":
+                assert len(calls()) == (3 if retry_outcome == "unverified_result" else 2)
+                assert session.provider_state.payload["session_id"] == "original-native"
+                rejected = session.metadata[RECOVERY_METADATA_KEY]
+                # A failed continuation is not a blind retry: the previous
+                # binding is kept and the manual choice is re-offered.
+                assert rejected["status"] == "awaiting_user"
+                assert rejected.get("can_continue", True) is True
+                return
+            retry_call = calls()[2]
+            # The failed input is not resent; the fresh session is seeded from
+            # the saved conversation context.
+            assert retry_call["resume"] is None
+            assert retry_call["args"][retry_call["args"].index("--tools") + 1] == ""
+            assert "--safe-mode" in retry_call["args"]
+            stdin = retry_call["stdin"]
+            assert "User: Earlier private question" in stdin
+            assert "Assistant: First answer" in stdin
+            assert "retry this exact text" in stdin
+            assert "Continue the interrupted request" in stdin
+            system = retry_call["system"]
+            assert "Trusted local instruction" in system
+            assert "Earlier private question" not in system
+            assert "First answer" not in system
+            assert session.metadata[RECOVERY_METADATA_KEY]["status"] == "recovered"
+            assert session.messages[-1]["content"] == "Recovered answer"
+            fresh_id = retry_call["args"][retry_call["args"].index("--session-id") + 1]
+            assert fresh_id != "original-native"
+            assert session.provider_state.payload["session_id"] == fresh_id
+            # The next turn resumes the new confirmed native session.
+            await send("The next turn", "next")
+            assert calls()[3]["resume"] == fresh_id
+            assert calls()[3]["stdin"].endswith("User message:\nThe next turn")
+    finally:
+        await loop.aclose()

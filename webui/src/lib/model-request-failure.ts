@@ -59,12 +59,18 @@ export function resolveModelRequestFailureCopy(
     titleKey = "errors.modelRequestFailed.timeoutTitle";
   } else if (details.errorKind === "rate_limit") {
     titleKey = "errors.modelRequestFailed.rateLimitTitle";
+  } else if (details.errorKind === "usage_limit") {
+    titleKey = "errors.modelRequestFailed.usageLimitTitle";
   } else if (details.errorKind === "server") {
     titleKey = "errors.modelRequestFailed.serverTitle";
   }
   const attempts = details.attempts;
   let bodyKey = "errors.modelRequestFailed.body";
-  if (details.errorKind === "billing") {
+  if (details.errorKind === "usage_limit") {
+    bodyKey = details.resetTime && details.resetTimezone
+      ? "errors.modelRequestFailed.usageLimitBodyWithReset"
+      : "errors.modelRequestFailed.usageLimitBody";
+  } else if (details.errorKind === "billing") {
     bodyKey = "errors.modelRequestFailed.billingBody";
   } else if (details.errorKind === "authentication") {
     bodyKey = "errors.modelRequestFailed.authenticationBody";
@@ -74,6 +80,6 @@ export function resolveModelRequestFailureCopy(
 
   return {
     title: t(titleKey),
-    body: t(bodyKey, { attempts }),
+    body: t(bodyKey, { attempts, resetTime: details.resetTime, timeZone: details.resetTimezone }),
   };
 }

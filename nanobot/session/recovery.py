@@ -516,8 +516,8 @@ def recovery_state_from_metadata(metadata: Mapping[str, Any] | None) -> dict[str
         payload["can_continue"] = can_continue
     failure_error_kind = state.get("failure_error_kind")
     if isinstance(failure_error_kind, str) and failure_error_kind in {
-        "authentication", "billing", "connection", "timeout", "rate_limit", "server", "unknown",
-        "unsupported_image", "image_request_rejected" "policy_rejection",
+        "authentication", "billing", "connection", "timeout", "rate_limit", "usage_limit",
+        "server", "unknown", "unsupported_image", "image_request_rejected", "policy_rejection",
     }:
         payload["failure_error_kind"] = failure_error_kind
     # Policy-rejection details are display facts, exposed only for that kind
@@ -536,4 +536,18 @@ def recovery_state_from_metadata(metadata: Mapping[str, Any] | None) -> dict[str
             payload["failure_detail"] = failure_detail
     if state.get("reply_preserved") is True:
         payload["reply_preserved"] = True
+    # Limit-reset details are transient display facts, exposed only for the
+    # usage-limit kind and only when both values still validate; anything
+    # else (including raw or stale provider text) is dropped at this boundary.
+    failure_reset_time = state.get("failure_reset_time")
+    failure_reset_timezone = state.get("failure_reset_timezone")
+    if (
+        failure_error_kind == "usage_limit"
+        and isinstance(failure_reset_time, str)
+        and isinstance(failure_reset_timezone, str)
+        and valid_reset_clock(failure_reset_time)
+        and valid_reset_timezone(failure_reset_timezone)
+    ):
+        payload["failure_reset_time"] = failure_reset_time
+        payload["failure_reset_timezone"] = failure_reset_timezone
     return payload

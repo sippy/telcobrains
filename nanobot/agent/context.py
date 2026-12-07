@@ -86,29 +86,35 @@ class ContextBuilder:
         session_summary: SessionSummary | None = None,
         workspace: Path | None = None,
         include_memory: bool = True,
+        include_memory_contents: bool = True,
         has_cron: bool = True,
+        include_tool_guidance: bool = True,
     ) -> str:
         """Build the system prompt from identity, bootstrap files, memory, and skills."""
         root = workspace or self.workspace
-        parts = [self._get_identity(channel=channel, workspace=root, include_memory=include_memory)]
+        parts = [self._get_identity(
+            channel=channel, workspace=root, include_memory=include_memory,
+            include_tool_guidance=include_tool_guidance,
+        )]
 
         bootstrap = self._load_bootstrap_files(root, include_memory=include_memory)
         if bootstrap:
             parts.append(bootstrap)
 
-        parts.append(render_template(
-            "agent/tool_contract.md", track_source=True, has_cron=has_cron, include_memory=include_memory,
-        ))
+        if include_tool_guidance:
+            parts.append(render_template(
+                "agent/tool_contract.md", track_source=True, has_cron=has_cron, include_memory=include_memory,
+            ))
 
         project_path = root.expanduser().resolve()
-        if project_path != self.workspace.expanduser().resolve():
+        if include_tool_guidance and project_path != self.workspace.expanduser().resolve():
             parts.append(
                 "# Current Project\n\n"
                 f"Working directory: {project_path}\n"
                 "Use it as the default root for project files and relative tool paths."
             )
 
-        if include_memory:
+        if include_memory and include_memory_contents:
             memory = self.memory.read_memory()
             if memory and not self._is_template_content(memory, "memory/MEMORY.md"):
                 parts.append(memory)
@@ -116,20 +122,21 @@ class ContextBuilder:
             elif self.memory.memory_file.is_file():
                 record_source(self.memory.memory_file, "", loaded=False)
 
-        excluded_skills = self._excluded_skills(include_memory=include_memory, has_cron=has_cron)
-        with self.skills.snapshot():
-            active_skills = self.skills.get_always_skills(exclude=excluded_skills)
-            if active_skills:
-                active_content = self.skills.load_skills_for_context(active_skills)
-                if active_content:
-                    parts.append(f"# Active Skills\n\n{active_content}")
+        if include_tool_guidance:
+            excluded_skills = self._excluded_skills(include_memory=include_memory, has_cron=has_cron)
+            with self.skills.snapshot():
+                active_skills = self.skills.get_always_skills(exclude=excluded_skills)
+                if active_skills:
+                    active_content = self.skills.load_skills_for_context(active_skills)
+                    if active_content:
+                        parts.append(f"# Active Skills\n\n{active_content}")
 
-            skills_summary = self.skills.build_skills_summary(
-                exclude=set(active_skills).union(excluded_skills),
-                workspace=root,
-            )
-        if skills_summary:
-            parts.append(render_template("agent/skills_section.md", skills_summary=skills_summary, track_source=True))
+                skills_summary = self.skills.build_skills_summary(
+                    exclude=set(active_skills).union(excluded_skills),
+                    workspace=root,
+                )
+            if skills_summary:
+                parts.append(render_template("agent/skills_section.md", skills_summary=skills_summary, track_source=True))
 
         if session_summary and session_summary["text"] != "(nothing)":
             parts.append(
@@ -141,7 +148,8 @@ class ContextBuilder:
         return "\n\n---\n\n".join(parts)
 
     def _get_identity(
-        self, channel: str | None = None, workspace: Path | None = None, *, include_memory: bool = True,
+        self, channel: str | None = None, workspace: Path | None = None, *,
+        include_memory: bool = True, include_tool_guidance: bool = True,
     ) -> str:
         root = workspace or self.workspace
         workspace_path = str(root.expanduser().resolve())
@@ -156,7 +164,8 @@ class ContextBuilder:
             agent_workspace_path=agent_workspace_path,
             include_memory=include_memory,
             runtime=runtime,
-            platform_policy=render_template("agent/platform_policy.md", system=system),
+            include_tool_guidance=include_tool_guidance,
+            platform_policy=render_template("agent/platform_policy.md", system=system) if include_tool_guidance else "",
             channel=channel or "",
         )
 
@@ -273,7 +282,9 @@ class ContextBuilder:
         channel: str | None = None,
         workspace: Path | None = None,
         include_memory: bool = True,
+        include_memory_contents: bool = True,
         has_cron: bool = True,
+        include_tool_guidance: bool = True,
     ) -> list[dict[str, Any]]:
         """Build a model transcript while preserving the fresh-turn boundary."""
         root = workspace or self.workspace
@@ -284,7 +295,9 @@ class ContextBuilder:
                     session_summary=transcript.session_summary,
                     workspace=root,
                     include_memory=include_memory,
+                    include_memory_contents=include_memory_contents,
                     has_cron=has_cron,
+                    include_tool_guidance=include_tool_guidance,
                 )
             messages: list[dict[str, Any]] = [
                 {"role": "system", "content": system_prompt},
