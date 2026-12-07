@@ -19,16 +19,35 @@ EMPTY_FINAL_RESPONSE_MESSAGE = (
     "Please try again or narrow the task."
 )
 
+# No-tools finalization must never invite the model back into the tool
+# workflow: a tools-less request cannot dispatch calls, so any tool request
+# or tool-call markup it produces is an unsuccessful finalization.
 FINALIZATION_RETRY_PROMPT = (
-    "Please provide your response to the user based on the conversation above."
+    "Based only on the conversation and tool results above, provide a concise "
+    "final response to the user. Do not call or request tools, and do not "
+    "output tool-call markup. Do not claim the task is complete unless the "
+    "evidence above clearly shows it is complete. State what was done, what "
+    "remains, and the best next step if anything is incomplete."
 )
 
 BUDGET_EXHAUSTED_FINALIZATION_PROMPT = (
     "The tool-call budget for this turn is exhausted. Based only on the "
     "conversation and tool results above, provide a concise final response to "
-    "the user. Do not call or request tools. Do not claim the task is complete "
-    "unless the evidence above clearly shows it is complete. State what was "
-    "done, what remains, and the best next step if anything is incomplete."
+    "the user. Do not call or request tools, and do not output tool-call "
+    "markup. Do not claim the task is complete unless the evidence above "
+    "clearly shows it is complete. State what was done, what remains, and the "
+    "best next step if anything is incomplete."
+)
+
+# One-shot recovery for blank (e.g. thinking-only) responses. Unlike
+# finalization this round still carries the turn's authorized tools, so the
+# model can dispatch the work it was about to do before it answers.
+EMPTY_RESPONSE_RECOVERY_PROMPT = (
+    "Your last response contained no visible answer. Continue the task: call "
+    "the tools that still need to run (do not repeat tool calls that already "
+    "have results above), or if the task is complete, provide your final "
+    "answer to the user now. Do not claim the task is complete unless the "
+    "evidence above clearly shows it is complete."
 )
 
 LENGTH_RECOVERY_PROMPT = (
@@ -63,9 +82,49 @@ def is_blank_text(content: str | None) -> bool:
     return content is None or not content.strip()
 
 
+# Native in-band tool-call block (e.g. SGLang's qwen3_coder markup): a
+# tool-call open/close tag pair wrapping one or more function/parameter
+# entries. Tag tokens are written with unicode escapes so a literal block
+# can never be embedded in prompt-adjacent source or log text.
+_TOOL_CALL_OPEN = "\u003ctool_call\u003e"
+_TOOL_CALL_CLOSE = "\u003c/tool_call\u003e"
+_TOOL_CALL_BLOCK_RE = re.compile(
+    re.escape(_TOOL_CALL_OPEN) + r"(.*?)" + re.escape(_TOOL_CALL_CLOSE),
+    re.DOTALL,
+)
+
+
+def is_tool_call_markup_only(content: str | None) -> bool:
+    """True when *content* is entirely well-formed native tool-call markup.
+
+    Only a response whose whole text consists of complete tool-call blocks,
+    each carrying at least one function entry, is recognized. Prose, quoted
+    examples, and code samples that merely contain such blocks are never
+    treated as calls, and the markup is never executed or reinterpreted.
+    """
+    if content is None:
+        return False
+    text = content.strip()
+    if not text:
+        return False
+    blocks = _TOOL_CALL_BLOCK_RE.findall(text)
+    if not blocks:
+        return False
+    if any(_TOOL_CALL_OPEN in block or _TOOL_CALL_CLOSE in block for block in blocks):
+        return False
+    if not all("\u003cfunction=" in block for block in blocks):
+        return False
+    return not _TOOL_CALL_BLOCK_RE.sub("", text).strip()
+
+
 def build_finalization_retry_message() -> dict[str, str]:
     """A short no-tools-allowed prompt for final answer recovery."""
     return {"role": "user", "content": FINALIZATION_RETRY_PROMPT}
+
+
+def build_empty_response_recovery_message() -> dict[str, str]:
+    """One normal tool-enabled round for a blank response before finalization."""
+    return {"role": "user", "content": EMPTY_RESPONSE_RECOVERY_PROMPT}
 
 
 def build_budget_exhausted_finalization_message() -> dict[str, str]:

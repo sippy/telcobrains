@@ -13,7 +13,7 @@ from nanobot.providers.base import (
     ProviderConversationState,
     ToolCallRequest,
 )
-from nanobot.utils.runtime import EMPTY_FINAL_RESPONSE_MESSAGE
+from nanobot.utils.runtime import EMPTY_FINAL_RESPONSE_MESSAGE, FINALIZATION_RETRY_PROMPT
 
 
 @pytest.fixture
@@ -103,9 +103,7 @@ async def test_goal_closing_after_tool_overrun_gets_bounded_finalization(run_spe
             )
         assert kwargs["tools"] is None
         assert kwargs["messages"][-2]["content"] == "goal completed"
-        assert kwargs["messages"][-1]["content"] == (
-            "Please provide your response to the user based on the conversation above."
-        )
+        assert kwargs["messages"][-1]["content"] == FINALIZATION_RETRY_PROMPT
         return LLMResponse(
             content="Provider unavailable." if finalization_fails else "All goal work is complete.",
             finish_reason="error" if finalization_fails else "stop",

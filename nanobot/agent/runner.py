@@ -63,9 +63,11 @@ from nanobot.utils.prompt_templates import render_template
 from nanobot.utils.runtime import (
     EMPTY_FINAL_RESPONSE_MESSAGE,
     build_budget_exhausted_finalization_message,
+    build_empty_response_recovery_message,
     build_finalization_retry_message,
     build_length_recovery_message,
     is_blank_text,
+    is_tool_call_markup_only,
 )
 
 
@@ -448,6 +450,8 @@ class AgentRunner:
         external_lookup_counts: dict[str, int] = {}
         workspace_violation_counts: dict[str, int] = {}
         empty_content_retries = 0
+        # Spent the turn's one tool-enabled recovery round for blank output.
+        empty_response_recovery_used = False
         # Segments from one uninterrupted length-recovery chain. Tool work or
         # injected user input starts a new logical answer and clears the chain.
         length_recovery_parts: list[str] = []
@@ -734,6 +738,32 @@ class AgentRunner:
                         await hook.on_stream_end(context, resuming=False)
                     await hook.after_iteration(context)
                     continue
+                if (
+                    not empty_response_recovery_used
+                    and self._can_recover_with_tools(spec)
+                    and iteration + 1 < spec.max_iterations
+                ):
+                    # One bounded recovery round on the normal path: the model
+                    # keeps the turn's authorized tools and budget, so it can
+                    # dispatch the work it was about to do instead of being
+                    # forced into a tool-free finalization.
+                    empty_response_recovery_used = True
+                    logger.warning(
+                        "Empty response on turn {} for {} after {} retries; "
+                        "giving one tool-enabled recovery before finalization",
+                        iteration,
+                        spec.session_key or "default",
+                        empty_content_retries,
+                    )
+                    if hook.wants_streaming():
+                        await hook.on_stream_end(context, resuming=False)
+                    messages.append({
+                        "role": "user",
+                        "content": build_empty_response_recovery_message()["content"],
+                        HIDDEN_HISTORY_META: {"kind": "internal_continuation"},
+                    })
+                    await hook.after_iteration(context)
+                    continue
                 logger.warning(
                     "Empty response on turn {} for {} after {} retries; attempting finalization",
                     iteration,
@@ -758,6 +788,19 @@ class AgentRunner:
                 context.tool_calls = list(response.tool_calls)
                 original_content = response.content
                 clean = hook.finalize_content(context, response.content)
+                if response.has_tool_calls or is_tool_call_markup_only(clean):
+                    # A tool-free finalization still asking for tools produced no
+                    # answer: the calls could not dispatch, so the finalization
+                    # fails instead of completing the turn.
+                    logger.warning(
+                        "Finalization for {} returned tool calls without tool "
+                        "execution (structured: {}, markup-only: {}); treating "
+                        "it as unsuccessful",
+                        spec.session_key or "default",
+                        len(response.tool_calls),
+                        is_tool_call_markup_only(clean),
+                    )
+                    clean = ""
 
             if response.finish_reason == "length":
                 if len(length_recovery_parts) < _MAX_LENGTH_RECOVERIES:
@@ -1414,6 +1457,11 @@ class AgentRunner:
         return response
 
     @staticmethod
+    def _can_recover_with_tools(spec: AgentRunSpec) -> bool:
+        """True when a normal tool-enabled round could still make progress."""
+        return spec.runtime.provider.supports_tool_calls and bool(spec.tools.get_definitions())
+
+    @staticmethod
     def _finalization_retry_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         retry_messages = list(messages)
         retry_messages.append(build_finalization_retry_message())
@@ -1475,6 +1523,13 @@ class AgentRunner:
             session_key=spec.session_key,
         )
         clean = hook.finalize_content(context, response.content)
+        if is_tool_call_markup_only(clean):
+            logger.warning(
+                "Budget-exhausted finalization for {} returned literal tool-call "
+                "markup without tool execution; using fallback",
+                spec.session_key or "default",
+            )
+            return None, usage
         if is_blank_text(clean):
             return None, usage
         return clean, usage

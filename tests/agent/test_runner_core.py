@@ -923,8 +923,14 @@ async def test_runner_uses_specific_message_after_empty_finalization_retry():
 
 
 @pytest.mark.asyncio
-async def test_empty_finalization_retry_discards_candidate_provider_state():
+async def test_empty_finalization_retry_with_tool_calls_fails_and_discards_state():
+    """A tool-free finalization returning tool calls produced no answer.
+
+    The calls cannot dispatch, so the finalization is unsuccessful (the turn
+    ends empty, not completed) and the candidate provider state is discarded.
+    """
     from nanobot.agent.runner import AgentRunner
+    from nanobot.utils.runtime import EMPTY_FINAL_RESPONSE_MESSAGE
 
     candidate = ProviderConversationState(
         kind="openai_responses",
@@ -968,7 +974,8 @@ async def test_empty_finalization_retry_discards_candidate_provider_state():
     ))
 
     tools.execute.assert_not_awaited()
-    assert result.final_content == "finalized without tools"
+    assert result.final_content == EMPTY_FINAL_RESPONSE_MESSAGE
+    assert result.stop_reason == "empty_final_response"
     assert result.provider_state is None
 
 
@@ -1355,3 +1362,323 @@ async def test_interrupted_output_ownership_survives_persistence_and_later_check
     assert persisted_interrupted == persisted_message(interrupted)
     assert persisted_interrupted["response_input_ids"] == ([] if automated else ["input-1"])
     assert any(interrupted in cp["preceding_messages"] for cp in checkpoints)
+
+
+def _tool_call_markup(name="exec", parameter="command", value="ls -la") -> str:
+    """Structural twin of the 2026-12-03 incident's literal final content.
+
+    One well-formed native tool-call block (tag tokens are built with unicode
+    escapes so a literal block never enters this source file).
+    """
+    open_tag = "\u003ctool_call\u003e"
+    close_tag = "\u003c/tool_call\u003e"
+    func_open = "\u003cfunction=" + name + "\u003e"
+    func_close = "\u003c/function\u003e"
+    param_open = "\u003cparameter=" + parameter + "\u003e"
+    param_close = "\u003c/parameter\u003e"
+    return (
+        open_tag + "\n" + func_open + "\n"
+        + param_open + "\n" + value + "\n" + param_close + "\n"
+        + func_close + "\n" + close_tag
+    )
+
+
+@pytest.mark.asyncio
+async def test_runner_recovers_blank_response_with_one_tool_enabled_round():
+    """Thinking-only output gets one bounded, normal tool-enabled round.
+
+    Sequence: blank, blank (retries exhausted), recovery round with tools
+    where the model emits a structured call, one normal dispatch, final answer.
+    """
+    from nanobot.agent.runner import AgentRunner
+
+    publish = AsyncMock()
+    provider = MagicMock(spec=LLMProvider)
+    calls: list[dict] = []
+
+    async def chat_stream_with_retry(*, messages, tools=None, **kwargs):
+        calls.append({"messages": messages, "tools": tools})
+        attempt = len(calls)
+        if attempt <= 2:
+            return LLMResponse(
+                content=None,
+                reasoning_content="thinking only",
+                tool_calls=[],
+                usage=LLMUsage.reported(input_tokens=4, output_tokens=2),
+            )
+        if attempt == 3:
+            return LLMResponse(
+                content=None,
+                tool_calls=[
+                    ToolCallRequest(id="call_rec", name="exec", arguments={"command": "ls"})
+                ],
+                finish_reason="tool_calls",
+                usage=LLMUsage.reported(input_tokens=6, output_tokens=3),
+            )
+        return LLMResponse(
+            content="done",
+            tool_calls=[],
+            usage=LLMUsage.reported(input_tokens=8, output_tokens=5),
+        )
+
+    provider.chat_stream_with_retry = chat_stream_with_retry
+    tools = MagicMock()
+    tools.get_definitions.return_value = [
+        {"type": "function", "function": {"name": "exec", "parameters": {}}}
+    ]
+    tools.execute = AsyncMock(return_value="ok")
+
+    result = await AgentRunner().run(make_run_spec(provider,
+        initial_messages=[{"role": "user", "content": "do task"}],
+        tools=tools,
+        model="test-model",
+        max_iterations=5,
+        max_tool_result_chars=_MAX_TOOL_RESULT_CHARS,
+        events=EventSink(publish),
+    ))
+
+    assert result.final_content == "done"
+    assert result.stop_reason == "completed"
+    assert result.tools_used == ["exec"]
+    # Blank retries, the recovery round, and the answer round all keep the
+    # normal authorized tool set; nothing runs outside the tool round.
+    assert [item["tools"] is not None for item in calls] == [True, True, True, True]
+    recovery_note = calls[2]["messages"][-1]
+    assert recovery_note["role"] == "user"
+    assert "no visible answer" in recovery_note["content"]
+    assert recovery_note.get("_hidden_history") == {"kind": "internal_continuation"}
+    tools.execute.assert_awaited_once()
+    assert result.usage is not None
+    assert result.usage.input_tokens == 22
+    assert result.usage.output_tokens == 12
+    assert [(item.input_tokens, item.output_tokens) for item in result.round_usages] == [
+        (4, 2),
+        (4, 2),
+        (6, 3),
+        (8, 5),
+    ]
+    completed = [
+        call.args[0]
+        for call in publish.await_args_list
+        if isinstance(call.args[0], ModelRequestEvent)
+        and call.args[0].phase == "completed"
+    ]
+    assert len(completed) == 4
+
+
+@pytest.mark.asyncio
+async def test_runner_blank_recovery_fallthrough_ends_incomplete_without_dispatch():
+    """If the model stays blank through the recovery round, the turn ends as
+    an honest empty final response; no tool ever dispatches and no second
+    recovery round is granted."""
+    from nanobot.agent.runner import AgentRunner
+    from nanobot.utils.runtime import EMPTY_FINAL_RESPONSE_MESSAGE
+
+    provider = MagicMock(spec=LLMProvider)
+    calls: list[dict] = []
+
+    async def chat_stream_with_retry(*, messages, tools=None, **kwargs):
+        calls.append({"messages": messages, "tools": tools})
+        return LLMResponse(
+            content=None,
+            reasoning_content="thinking only",
+            tool_calls=[],
+            usage=LLMUsage.reported(input_tokens=2, output_tokens=1),
+        )
+
+    provider.chat_stream_with_retry = chat_stream_with_retry
+    tools = MagicMock()
+    tools.get_definitions.return_value = [
+        {"type": "function", "function": {"name": "exec", "parameters": {}}}
+    ]
+    tools.execute = AsyncMock(return_value="must not run")
+
+    result = await AgentRunner().run(make_run_spec(provider,
+        initial_messages=[{"role": "user", "content": "do task"}],
+        tools=tools,
+        model="test-model",
+        max_iterations=5,
+        max_tool_result_chars=_MAX_TOOL_RESULT_CHARS,
+    ))
+
+    tools.execute.assert_not_awaited()
+    assert result.final_content == EMPTY_FINAL_RESPONSE_MESSAGE
+    assert result.stop_reason == "empty_final_response"
+    assert result.error == EMPTY_FINAL_RESPONSE_MESSAGE
+    # blank, blank (retries exhausted -> recovery), blank, tool-free finalization;
+    # each blank round consumes its own iteration, and no second recovery fires.
+    assert [item["tools"] is not None for item in calls] == [True, True, True, False]
+    recovery_notes = [
+        msg for msg in calls[2]["messages"]
+        if msg.get("_hidden_history") == {"kind": "internal_continuation"}
+    ]
+    assert len(recovery_notes) == 1
+    assert "no visible answer" in recovery_notes[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_runner_literal_tool_markup_in_finalization_is_not_completion():
+    """The incident shape: a tool-free finalization answered with literal
+    tool-call markup. It never dispatches, is not counted as completion, and
+    is not persisted as an assistant message."""
+    from nanobot.agent.runner import AgentRunner
+    from nanobot.utils.runtime import EMPTY_FINAL_RESPONSE_MESSAGE
+
+    provider = MagicMock(spec=LLMProvider)
+    calls: list[dict] = []
+    markup = _tool_call_markup()
+
+    async def chat_stream_with_retry(*, messages, tools=None, **kwargs):
+        calls.append({"tools": tools})
+        if len(calls) == 4:  # the tool-free finalization request
+            return LLMResponse(
+                content=markup,
+                finish_reason="stop",
+                usage=LLMUsage.reported(input_tokens=3, output_tokens=9),
+            )
+        return LLMResponse(
+            content=None,
+            reasoning_content="thinking only",
+            tool_calls=[],
+            usage=LLMUsage.reported(input_tokens=2, output_tokens=1),
+        )
+
+    provider.chat_stream_with_retry = chat_stream_with_retry
+    tools = MagicMock()
+    tools.get_definitions.return_value = [
+        {"type": "function", "function": {"name": "exec", "parameters": {}}}
+    ]
+    tools.execute = AsyncMock(return_value="must not run")
+
+    result = await AgentRunner().run(make_run_spec(provider,
+        initial_messages=[{"role": "user", "content": "do task"}],
+        tools=tools,
+        model="test-model",
+        max_iterations=5,
+        max_tool_result_chars=_MAX_TOOL_RESULT_CHARS,
+    ))
+
+    tools.execute.assert_not_awaited()
+    assert result.final_content == EMPTY_FINAL_RESPONSE_MESSAGE
+    assert result.stop_reason == "empty_final_response"
+    assert result.error == EMPTY_FINAL_RESPONSE_MESSAGE
+    assert calls[3]["tools"] is None
+    assert all(msg.get("content") != markup for msg in result.messages)
+    assistant_contents = [
+        msg["content"] for msg in result.messages if msg.get("role") == "assistant"
+    ]
+    assert assistant_contents == [EMPTY_FINAL_RESPONSE_MESSAGE]
+    # The run stays resumable: the transcript ends at the last real exchange.
+    assert result.messages[0] == {"role": "user", "content": "do task"}
+
+
+@pytest.mark.asyncio
+async def test_runner_blank_on_last_iteration_finalizes_without_recovery():
+    """No recovery round when the turn has no iteration budget left."""
+    from nanobot.agent.runner import AgentRunner
+
+    provider = MagicMock(spec=LLMProvider)
+    calls: list[dict] = []
+
+    async def chat_stream_with_retry(*, messages, tools=None, **kwargs):
+        calls.append({"messages": messages, "tools": tools})
+        attempt = len(calls)
+        if attempt == 1:
+            return LLMResponse(
+                content=None,
+                tool_calls=[ToolCallRequest(id="call_1", name="exec", arguments={"command": "ls"})],
+                finish_reason="tool_calls",
+                usage=LLMUsage.reported(input_tokens=2, output_tokens=2),
+            )
+        if attempt == 2:
+            return LLMResponse(
+                content=None,
+                reasoning_content="thinking only",
+                tool_calls=[],
+                usage=LLMUsage.reported(input_tokens=2, output_tokens=1),
+            )
+        return LLMResponse(
+            content="honest final",
+            tool_calls=[],
+            usage=LLMUsage.reported(input_tokens=3, output_tokens=4),
+        )
+
+    provider.chat_stream_with_retry = chat_stream_with_retry
+    tools = MagicMock()
+    tools.get_definitions.return_value = [
+        {"type": "function", "function": {"name": "exec", "parameters": {}}}
+    ]
+    tools.execute = AsyncMock(return_value="ok")
+
+    result = await AgentRunner().run(make_run_spec(provider,
+        initial_messages=[{"role": "user", "content": "do task"}],
+        tools=tools,
+        model="test-model",
+        max_iterations=2,
+        max_tool_result_chars=_MAX_TOOL_RESULT_CHARS,
+    ))
+
+    assert result.final_content == "honest final"
+    assert result.stop_reason == "max_iterations"
+    # tool round, blank on the last iteration (its retry continue exhausts the
+    # budget), budget-exhausted tool-free finalization; no recovery round
+    # because no iteration budget remains.
+    assert [item["tools"] is not None for item in calls] == [True, True, False]
+    assert "tool-call budget" in calls[2]["messages"][-1]["content"]
+    assert all(
+        "no visible answer" not in str(msg.get("content", ""))
+        for item in calls for msg in item["messages"]
+    )
+    tools.execute.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_runner_budget_exhausted_finalization_markup_uses_fallback():
+    """A budget-exhausted finalization answered with literal tool-call markup
+    is unsuccessful: the max-iterations fallback reports the incomplete state.
+    """
+    from nanobot.agent.runner import AgentRunner
+
+    provider = MagicMock(spec=LLMProvider)
+    calls: list[dict] = []
+    markup = _tool_call_markup()
+
+    async def chat_stream_with_retry(*, messages, tools=None, **kwargs):
+        calls.append({"messages": messages, "tools": tools})
+        if len(calls) == 1:
+            return LLMResponse(
+                content=None,
+                tool_calls=[ToolCallRequest(id="call_1", name="exec", arguments={"command": "ls"})],
+                finish_reason="tool_calls",
+                usage=LLMUsage.reported(input_tokens=2, output_tokens=2),
+            )
+        return LLMResponse(
+            content=markup,
+            finish_reason="stop",
+            usage=LLMUsage.reported(input_tokens=3, output_tokens=9),
+        )
+
+    provider.chat_stream_with_retry = chat_stream_with_retry
+    tools = MagicMock()
+    tools.get_definitions.return_value = [
+        {"type": "function", "function": {"name": "exec", "parameters": {}}}
+    ]
+    tools.execute = AsyncMock(return_value="ok")
+
+    result = await AgentRunner().run(make_run_spec(provider,
+        initial_messages=[{"role": "user", "content": "do task"}],
+        tools=tools,
+        model="test-model",
+        max_iterations=1,
+        max_tool_result_chars=_MAX_TOOL_RESULT_CHARS,
+    ))
+
+    tools.execute.assert_awaited_once()
+    assert result.stop_reason == "max_iterations"
+    assert result.final_content == (
+        "I reached the maximum number of tool call iterations (1) "
+        "without completing the task. You can try breaking the task into smaller steps."
+    )
+    assert calls[1]["tools"] is None
+    assert "tool-call budget" in calls[1]["messages"][-1]["content"]
+    assert all(msg.get("content") != markup for msg in result.messages)
