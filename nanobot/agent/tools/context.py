@@ -108,3 +108,4 @@ class ToolContext:
     runtime_control: RuntimeControl | None = None
     exec_owner_key: Callable[[], str] | None = None
     local_trigger_store: LocalTriggerStore | None = None
+    resolve_model_preset: Callable[[str], LLMRuntime] | None = None

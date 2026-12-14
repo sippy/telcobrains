@@ -27,8 +27,10 @@ from nanobot.bus.events import InboundMessage
 from nanobot.bus.queue import MessageBus
 from nanobot.bus.runtime_events import TurnRunStatusChanged
 from nanobot.config import Config
+from nanobot.config.schema import ModelPresetConfig
 from nanobot.nanobot import Nanobot
 from nanobot.providers.base import GenerationSettings, LLMProvider, LLMResponse, ToolCallRequest
+from nanobot.providers.factory import ProviderSnapshot
 from nanobot.session.manager import SESSION_CACHE_MAX_SIZE, SessionManager
 from nanobot.session.webui_turns import WebuiTurnRoutePolicy
 from nanobot.utils.llm_runtime import LLMRuntime
@@ -73,6 +75,59 @@ async def control(manager, ctx, task_id, action=None, message=None):
 async def settled(manager):
     await asyncio.gather(*list(manager._running_tasks.values()), return_exceptions=True)
     await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait", [False, True])
+async def test_child_model_preset_preserves_parent_runtime_and_task_ownership(tmp_path, wait):
+    parent = make_provider("parent-model")
+    child = make_provider("child-model")
+    child.chat_stream_with_retry = AsyncMock(return_value=LLMResponse(content="Child findings"))
+    preset = ModelPresetConfig(model="child-model", max_tokens=2048, context_window_tokens=32000)
+    loop = make_agent_loop(
+        bus=MessageBus(), provider=parent, workspace=tmp_path,
+        model_presets={"child": preset},
+        preset_snapshot_loader=lambda name: ProviderSnapshot(
+            provider=child, model=preset.model, context_window_tokens=preset.context_window_tokens,
+            signature=(name,), generation=preset.to_generation_settings(), model_preset=name,
+        ),
+    )
+    runtime = loop.llm_runtime()
+    ctx = RequestContext("websocket", "topic", session_key="websocket:topic", runtime=runtime)
+    try:
+        with request_context(ctx):
+            missing = await loop.tools.execute("subagent", {
+                "action": "create", "task": "Inspect configuration", "model_preset": "missing",
+            })
+            assert is_tool_error_result(missing)
+            assert "Available: child" in missing
+            blank = await loop.tools.execute("subagent", {
+                "action": "create", "task": "Inspect configuration", "model_preset": " ",
+            })
+            assert is_tool_error_result(blank)
+            assert not loop.subagents.statuses_for_session(ctx.session_key)
+            result = await loop.tools.execute("subagent", {
+                "action": "create", "task": "Inspect configuration", "model_preset": "child", "wait": wait,
+            })
+        if wait:
+            assert result == "Child findings"
+        else:
+            assert "started" in result
+            await settled(loop.subagents)
+        status, = loop.subagents.statuses_for_session(ctx.session_key).values()
+        assert status.state == "done"
+        assert status.result == "Child findings"
+        if not wait:
+            notice = await asyncio.wait_for(loop.bus.consume_inbound(), timeout=2)
+            assert notice.session_key == ctx.session_key
+            assert notice.metadata["subagent_task_id"] == status.task_id
+        child.chat_stream_with_retry.assert_awaited_once()
+        assert child.chat_stream_with_retry.call_args.kwargs["model"] == "child-model"
+        assert child.chat_stream_with_retry.call_args.kwargs["max_tokens"] == 2048
+        assert loop.llm_runtime() == runtime
+        assert loop.provider is parent
+    finally:
+        await loop.aclose()
 
 
 @pytest.mark.asyncio
